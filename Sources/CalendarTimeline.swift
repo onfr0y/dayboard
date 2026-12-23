@@ -245,16 +245,24 @@ struct CalendarTimeline: View {
         }
         .padding(19)
         .background {
-            ZStack {
+            if #available(macOS 26, *) {
                 TimelineGlass()
-                Color(white: 0.04).opacity(0.62)
+            } else {
+                ZStack {
+                    TimelineGlass()
+                    Color(white: 0.04).opacity(0.62)
+                }
             }
         }
         .clipShape(RoundedRectangle(cornerRadius: 27, style: .continuous))
         .overlay {
-            RoundedRectangle(cornerRadius: 27, style: .continuous)
-                .strokeBorder(.white.opacity(0.22), lineWidth: 1)
-                .allowsHitTesting(false)
+            if #available(macOS 26, *) {
+                EmptyView()
+            } else {
+                RoundedRectangle(cornerRadius: 27, style: .continuous)
+                    .strokeBorder(.white.opacity(0.22), lineWidth: 1)
+                    .allowsHitTesting(false)
+            }
         }
         .environment(\.colorScheme, .dark)
     }
@@ -615,7 +623,15 @@ struct CalendarTimeline: View {
 }
 
 private struct TimelineGlass: NSViewRepresentable {
-    func makeNSView(context: Context) -> NSVisualEffectView {
+    func makeNSView(context: Context) -> NSView {
+        if #available(macOS 26, *) {
+            let view = NSGlassEffectView()
+            view.cornerRadius = 27
+            view.style = .regular
+            view.appearance = NSAppearance(named: .darkAqua)
+            view.tintColor = NSColor(white: 0.14, alpha: 0.16)
+            return view
+        }
         let view = NSVisualEffectView()
         view.material = .hudWindow
         view.blendingMode = .behindWindow
@@ -624,5 +640,5 @@ private struct TimelineGlass: NSViewRepresentable {
         return view
     }
 
-    func updateNSView(_ view: NSVisualEffectView, context: Context) {}
+    func updateNSView(_ view: NSView, context: Context) {}
 }

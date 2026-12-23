@@ -16,11 +16,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let meditation = SessionTimer(phase: .meditation) { [chime = NSSound(named: "Glass")] in
         if chime?.play() != true { NSSound.beep() }
     }
+    private var screenBreakPanel: DesktopPanel?
+    private let screenBreak = ScreenBreakManager()
     private let displayCorners = DisplayCorners()
     private var settings: NSWindow?
     private var eventEditorWindow: NSWindow?
     private var statusItem: NSStatusItem!
     private var visibilityItem: NSMenuItem!
+    private var screenBreakItem: NSMenuItem!
     private var displayCornersItem: NSMenuItem!
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -63,6 +66,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         menu.addItem(withTitle: "New Calendar Event…", action: #selector(newEvent), keyEquivalent: "n")
         menu.addItem(withTitle: "Show Pomodoro Timer", action: #selector(showPomodoro), keyEquivalent: "")
         menu.addItem(withTitle: "Show Meditation Timer", action: #selector(showMeditation), keyEquivalent: "")
+        menu.addItem(withTitle: "Show Screen Break", action: #selector(showScreenBreak), keyEquivalent: "")
+        screenBreakItem = menu.addItem(withTitle: screenBreak.menuTitle,
+                                       action: #selector(toggleScreenBreakReminders), keyEquivalent: "")
         menu.addItem(withTitle: "Refresh Dayboard", action: #selector(refresh), keyEquivalent: "r")
         menu.addItem(withTitle: "Connect Mac Calendar…", action: #selector(connectCalendar), keyEquivalent: "")
         menu.addItem(withTitle: "Switch Text Colour", action: #selector(switchTextColour), keyEquivalent: "")
@@ -73,6 +79,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         menu.addItem(withTitle: "Quit Dayboard", action: #selector(quit), keyEquivalent: "q")
         for item in menu.items { item.target = self }
         statusItem.menu = menu
+        screenBreak.onDue = { [weak self] in self?.presentScreenBreak() }
+        screenBreak.onEnabledChanged = { [weak self] _ in self?.updateScreenBreakMenu() }
+        updateScreenBreakMenu()
+        screenBreak.start()
         updateDisplayCornersMenu()
         displayCorners.refresh()
 
@@ -100,6 +110,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         if let meditationPanel, meditationPanel.isVisible {
             recoverTimerPosition(meditationPanel, for: meditation)
+        }
+        if let screenBreakPanel, screenBreakPanel.isVisible {
+            recoverScreenBreakPosition(screenBreakPanel)
         }
     }
 
@@ -141,6 +154,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             closeTimeline()
             pomodoroPanel?.orderOut(nil)
             meditationPanel?.orderOut(nil)
+            screenBreakPanel?.orderOut(nil)
             calendarPanel.orderOut(nil)
             agendaPanel.orderOut(nil)
             visibilityItem.title = "Show Desktop Board"
@@ -318,6 +332,89 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         showTimerPanel(meditationPanel, for: meditation)
     }
 
+    private func applyLiquidGlass(to panel: DesktopPanel, cornerRadius: CGFloat = 28) {
+        if #available(macOS 26, *), let content = panel.contentView {
+            let glass = NSGlassEffectView(frame: content.frame)
+            glass.cornerRadius = cornerRadius
+            glass.style = .regular
+            glass.appearance = NSAppearance(named: .darkAqua)
+            glass.tintColor = NSColor(white: 0.22, alpha: 0.10)
+            content.autoresizingMask = [.width, .height]
+            panel.contentView = glass
+            glass.contentView = content
+        }
+    }
+
+    private func screenBreakFrame() -> NSRect? {
+        guard let screen = agendaPanel?.screen ?? NSScreen.screens.first else { return nil }
+        let usable = screen.visibleFrame
+        let width = min(340, usable.width - 48)
+        let height = min(432, usable.height - 48)
+        return NSRect(x: usable.midX - width / 2, y: usable.midY - height / 2, width: width, height: height)
+    }
+
+    @objc private func showScreenBreak() {
+        presentScreenBreak()
+    }
+
+    private func presentScreenBreak() {
+        if screenBreakPanel == nil { screenBreakPanel = makeScreenBreakPanel() }
+        guard let panel = screenBreakPanel else { return }
+        recoverScreenBreakPosition(panel)
+        panel.orderFrontRegardless()
+        panel.makeKey()
+    }
+
+    private func makeScreenBreakPanel() -> DesktopPanel? {
+        guard let frame = screenBreakFrame() else { return nil }
+        let title = "Dayboard Screen Break"
+        let dismiss: () -> Void = { [weak self] in
+            self?.screenBreakPanel?.orderOut(nil)
+        }
+        let panel = desktopPanel(title: title, level: .floating,
+                                 content: ScreenBreakPanelView(manager: screenBreak, dismiss: dismiss))
+        applyLiquidGlass(to: panel, cornerRadius: 28)
+        panel.hasShadow = true
+        panel.collectionBehavior = [.moveToActiveSpace, .ignoresCycle, .fullScreenNone]
+        panel.onCancel = { [weak self] in
+            self?.screenBreak.dismiss()
+            dismiss()
+        }
+        panel.setFrame(frame, display: true)
+        panel.isMovable = true
+        panel.setFrameAutosaveName(title)
+        if panel.setFrameUsingName(title), panel.frame.size != frame.size {
+            var restored = NSRect(origin: panel.frame.origin, size: frame.size)
+            if let screen = panel.screen {
+                let visible = screen.visibleFrame
+                restored.origin.y = max(visible.minY, min(restored.minY, visible.maxY - restored.height))
+            }
+            panel.setFrame(restored, display: true)
+        }
+        return panel
+    }
+
+    private func recoverScreenBreakPosition(_ panel: DesktopPanel) {
+        let dragArea = NSRect(x: panel.frame.minX + 22, y: panel.frame.maxY - 48,
+                              width: panel.frame.width - 80, height: 26)
+        let titleVisible = NSScreen.screens.contains { screen in
+            let visible = dragArea.intersection(screen.visibleFrame)
+            return visible.width >= 44 && visible.height >= 12
+        }
+        if !titleVisible, let fallback = screenBreakFrame() {
+            panel.setFrame(fallback, display: true)
+        }
+    }
+
+    @objc private func toggleScreenBreakReminders() {
+        screenBreak.toggleEnabled()
+        updateScreenBreakMenu()
+    }
+
+    private func updateScreenBreakMenu() {
+        screenBreakItem?.state = screenBreak.enabled ? .on : .off
+    }
+
     private func makeTimerPanel(for timer: SessionTimer) -> DesktopPanel? {
         guard let frame = timerFrame(for: timer) else { return nil }
         let title = "Dayboard \(timer.title)"
@@ -327,16 +424,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         let panel = desktopPanel(title: title, level: .floating,
                                  content: SessionTimerPanel(timer: timer, dismiss: dismiss))
-        if #available(macOS 26, *), let content = panel.contentView {
-            let glass = NSGlassEffectView(frame: content.frame)
-            glass.cornerRadius = 28
-            glass.style = .regular
-            glass.appearance = NSAppearance(named: .darkAqua)
-            glass.tintColor = NSColor(white: 0.14, alpha: 0.30)
-            content.autoresizingMask = [.width, .height]
-            panel.contentView = glass
-            glass.contentView = content
-        }
+        applyLiquidGlass(to: panel, cornerRadius: 28)
         panel.hasShadow = true
         panel.collectionBehavior = [.moveToActiveSpace, .ignoresCycle, .fullScreenNone]
         panel.onCancel = dismiss
@@ -385,6 +473,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc private func woke() {
         pomodoro.update()
         meditation.update()
+        screenBreak.handleWake()
         model.rollDate()
         schedule.refresh()
         Task { await model.refresh() }

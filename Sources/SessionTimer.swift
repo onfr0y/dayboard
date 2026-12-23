@@ -152,10 +152,28 @@ final class SessionTimer: ObservableObject {
 struct SessionTimerPanel: View {
     @ObservedObject var timer: SessionTimer
     let dismiss: () -> Void
+    @Namespace private var glassNamespace
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var displayedPhase: SessionTimer.Phase { timer.completedPhase ?? timer.phase }
+    private var statusText: String? {
+        if timer.completedPhase != nil { return "Done" }
+        if timer.running { return "Active" }
+        if timer.started { return "Paused" }
+        return nil
+    }
+
+    static func accent(for phase: SessionTimer.Phase) -> Color {
+        phase == .focus
+            ? Color(red: 0.62, green: 0.77, blue: 0.97)
+            : Color(red: 0.68, green: 0.85, blue: 0.73)
+    }
 
     var body: some View {
         if #available(macOS 26, *) {
-            content
+            GlassEffectContainer(spacing: 12) {
+                content
+            }
         } else {
             content
                 .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 28))
@@ -169,29 +187,27 @@ struct SessionTimerPanel: View {
                     PanelDragRegion()
                         .frame(maxWidth: .infinity, minHeight: 25, maxHeight: 25)
                         .accessibilityHidden(true)
-                    Text(timer.title)
-                        .font(.headline)
-                        .accessibilityAddTraits(.isHeader)
-                        .allowsHitTesting(false)
+                    HStack(spacing: 8) {
+                        Text(timer.title)
+                            .font(.headline)
+                            .accessibilityAddTraits(.isHeader)
+                        if let statusText {
+                            statusPill(statusText)
+                        }
+                    }
+                    .allowsHitTesting(false)
                 }
                 Button(action: dismiss) {
                     Image(systemName: "xmark")
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(.white)
                 }
-                .modifier(SessionTimerGlassChrome(height: 25))
+                .modifier(SessionTimerGlassChrome(height: 25, circular: true))
                 .keyboardShortcut(.cancelAction)
                 .accessibilityLabel("Close \(timer.title)")
             }
             if !timer.isMeditation {
-                Picker("Session type", selection: Binding(get: { timer.phase }, set: { timer.select($0) })) {
-                    ForEach([SessionTimer.Phase.focus, .rest], id: \.self) { phase in
-                        Text(phase.rawValue).tag(phase)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .disabled(timer.started)
+                phasePicker
             }
 
             SessionDial(timer: timer)
@@ -199,6 +215,7 @@ struct SessionTimerPanel: View {
             reset
                 .frame(maxWidth: .infinity)
             Divider()
+                .overlay(.white.opacity(0.12))
             if timer.isMeditation {
                 duration("Duration in minutes", phase: .meditation)
                     .disabled(timer.started)
@@ -218,6 +235,83 @@ struct SessionTimerPanel: View {
         .environment(\.colorScheme, .dark)
     }
 
+    @ViewBuilder
+    private func statusPill(_ text: String) -> some View {
+        let accent = Self.accent(for: displayedPhase)
+        let label = HStack(spacing: 4) {
+            Circle()
+                .fill(timer.running || timer.completedPhase != nil ? accent : .white.opacity(0.55))
+                .frame(width: 5, height: 5)
+            Text(text)
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(.white.opacity(0.9))
+        }
+        .padding(.horizontal, 7)
+        .padding(.vertical, 2.5)
+
+        if #available(macOS 26, *) {
+            label
+                .glassEffect(
+                    .regular.tint(accent.opacity(timer.running || timer.completedPhase != nil ? 0.22 : 0.08)),
+                    in: Capsule()
+                )
+        } else {
+            label
+                .background(.white.opacity(0.10), in: Capsule())
+        }
+    }
+
+    @ViewBuilder
+    private var phasePicker: some View {
+        if #available(macOS 26, *) {
+            HStack(spacing: 2) {
+                ForEach([SessionTimer.Phase.focus, .rest], id: \.self) { phase in
+                    let selected = timer.phase == phase
+                    Button {
+                        withAnimation(reduceMotion ? nil : .spring(response: 0.32, dampingFraction: 0.84)) {
+                            timer.select(phase)
+                        }
+                    } label: {
+                        Text(phase.rawValue)
+                            .font(.system(size: 12, weight: selected ? .semibold : .medium))
+                            .foregroundStyle(selected ? .white : .white.opacity(0.72))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 5)
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .background {
+                        if selected {
+                            Capsule()
+                                .fill(.clear)
+                                .glassEffect(
+                                    .regular.tint(Self.accent(for: phase).opacity(0.26)).interactive(),
+                                    in: Capsule()
+                                )
+                                .glassEffectID("phaseSelection", in: glassNamespace)
+                        }
+                    }
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                }
+            }
+            .padding(3)
+            .glassEffect(.regular, in: Capsule())
+            .opacity(timer.started ? 0.55 : 1)
+            .disabled(timer.started)
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel("Session type")
+        } else {
+            Picker("Session type", selection: Binding(get: { timer.phase }, set: { timer.select($0) })) {
+                ForEach([SessionTimer.Phase.focus, .rest], id: \.self) { phase in
+                    Text(phase.rawValue).tag(phase)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .disabled(timer.started)
+        }
+    }
+
     private var reset: some View {
         Button { timer.reset() } label: {
             Label("Reset", systemImage: "arrow.counterclockwise")
@@ -227,19 +321,65 @@ struct SessionTimerPanel: View {
         .help("Reset to the chosen duration")
     }
 
+    @ViewBuilder
     private func duration(_ label: String, phase: SessionTimer.Phase) -> some View {
         let value = Binding(get: { timer.minutes(for: phase) },
                             set: { timer.setMinutes($0, for: phase) })
-        return HStack {
-            Text(label).font(.system(size: 12))
-            Spacer()
-            TextField(label, value: value, format: .number.grouping(.never))
-                .labelsHidden()
-                .multilineTextAlignment(.trailing)
-                .font(.system(size: 12, design: .monospaced))
-                .frame(width: 45)
-            Stepper(label, value: value, in: SessionTimer.minuteRange)
-                .labelsHidden()
+        if #available(macOS 26, *) {
+            HStack {
+                Text(label)
+                    .font(.system(size: 12))
+                    .foregroundStyle(.white.opacity(0.88))
+                Spacer()
+                HStack(spacing: 4) {
+                    Button {
+                        timer.setMinutes(timer.minutes(for: phase) - 1, for: phase)
+                    } label: {
+                        Image(systemName: "minus")
+                            .font(.system(size: 10, weight: .semibold))
+                            .frame(width: 22, height: 22)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(timer.minutes(for: phase) <= SessionTimer.minuteRange.lowerBound)
+                    .accessibilityLabel("Decrease \(label)")
+
+                    TextField(label, value: value, format: .number.grouping(.never))
+                        .textFieldStyle(.plain)
+                        .labelsHidden()
+                        .multilineTextAlignment(.center)
+                        .font(.system(size: 12, weight: .medium, design: .monospaced))
+                        .monospacedDigit()
+                        .frame(width: 36)
+
+                    Button {
+                        timer.setMinutes(timer.minutes(for: phase) + 1, for: phase)
+                    } label: {
+                        Image(systemName: "plus")
+                            .font(.system(size: 10, weight: .semibold))
+                            .frame(width: 22, height: 22)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(timer.minutes(for: phase) >= SessionTimer.minuteRange.upperBound)
+                    .accessibilityLabel("Increase \(label)")
+                }
+                .padding(.horizontal, 5)
+                .padding(.vertical, 2)
+                .glassEffect(.regular.interactive(), in: Capsule())
+            }
+        } else {
+            HStack {
+                Text(label).font(.system(size: 12))
+                Spacer()
+                TextField(label, value: value, format: .number.grouping(.never))
+                    .labelsHidden()
+                    .multilineTextAlignment(.trailing)
+                    .font(.system(size: 12, design: .monospaced))
+                    .frame(width: 45)
+                Stepper(label, value: value, in: SessionTimer.minuteRange)
+                    .labelsHidden()
+            }
         }
     }
 }
@@ -251,11 +391,7 @@ private struct SessionDial: View {
 
     private let diameter: CGFloat = 176
     private var displayedPhase: SessionTimer.Phase { timer.completedPhase ?? timer.phase }
-    private var accent: Color {
-        displayedPhase == .focus
-            ? Color(red: 0.62, green: 0.77, blue: 0.97)
-            : Color(red: 0.68, green: 0.85, blue: 0.73)
-    }
+    private var accent: Color { SessionTimerPanel.accent(for: displayedPhase) }
     private var symbol: String {
         if finished { return "checkmark" }
         switch displayedPhase {
@@ -275,10 +411,16 @@ private struct SessionDial: View {
 
     var body: some View {
         ZStack {
-            Circle()
-                .fill(.black.opacity(0.22))
-            Circle()
-                .strokeBorder(.white.opacity(0.16), lineWidth: 1)
+            if #available(macOS 26, *) {
+                Circle()
+                    .fill(.clear)
+                    .glassEffect(.regular.tint(.black.opacity(0.16)), in: Circle())
+            } else {
+                Circle()
+                    .fill(.black.opacity(0.22))
+                Circle()
+                    .strokeBorder(.white.opacity(0.16), lineWidth: 1)
+            }
 
             ForEach(0..<60) { position in
                 let major = position.isMultiple(of: 5)
@@ -307,10 +449,20 @@ private struct SessionDial: View {
             .animation(reduceMotion || !timer.running || progress == 0 ? nil : .linear(duration: 0.9),
                        value: progress)
 
-            Circle()
-                .fill(.white.opacity(0.055))
-                .overlay { Circle().strokeBorder(.white.opacity(0.12)) }
-                .padding(31)
+            if #available(macOS 26, *) {
+                Circle()
+                    .fill(.clear)
+                    .glassEffect(
+                        .regular.tint(accent.opacity(timer.running ? 0.18 : 0.08)).interactive(),
+                        in: Circle()
+                    )
+                    .padding(31)
+            } else {
+                Circle()
+                    .fill(.white.opacity(0.055))
+                    .overlay { Circle().strokeBorder(.white.opacity(0.12)) }
+                    .padding(31)
+            }
             VStack(spacing: 4) {
                 Image(systemName: symbol)
                     .font(.system(size: 12, weight: .semibold))
@@ -452,21 +604,46 @@ struct PanelDragRegion: NSViewRepresentable {
 
 private struct SessionTimerGlassChrome: ViewModifier {
     var height: CGFloat
+    var circular = false
+    var prominent = false
 
     func body(content: Content) -> some View {
-        let capsule = Capsule()
-        let control = content
-            .controlSize(height > 25 ? .large : .small)
-            .frame(minHeight: height)
-            .background(.white.opacity(0.10), in: capsule)
-            .overlay {
-                capsule.strokeBorder(.white.opacity(0.24), lineWidth: 1)
-                    .allowsHitTesting(false)
-            }
         if #available(macOS 26, *) {
-            control.buttonStyle(.glass)
+            let sized = content
+                .controlSize(height > 25 ? .large : .small)
+                .frame(minWidth: circular ? height : nil, minHeight: height)
+            if prominent {
+                if circular {
+                    sized
+                        .buttonStyle(.glassProminent)
+                        .buttonBorderShape(.circle)
+                } else {
+                    sized
+                        .buttonStyle(.glassProminent)
+                        .buttonBorderShape(.capsule)
+                }
+            } else {
+                if circular {
+                    sized
+                        .buttonStyle(.glass)
+                        .buttonBorderShape(.circle)
+                } else {
+                    sized
+                        .buttonStyle(.glass)
+                        .buttonBorderShape(.capsule)
+                }
+            }
         } else {
-            control.buttonStyle(.bordered)
+            let capsule = Capsule()
+            content
+                .controlSize(height > 25 ? .large : .small)
+                .frame(minHeight: height)
+                .background(.white.opacity(0.10), in: capsule)
+                .overlay {
+                    capsule.strokeBorder(.white.opacity(0.24), lineWidth: 1)
+                        .allowsHitTesting(false)
+                }
+                .buttonStyle(.bordered)
         }
     }
 }
