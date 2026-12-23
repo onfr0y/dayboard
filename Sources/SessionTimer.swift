@@ -235,6 +235,7 @@ final class SessionTimer: ObservableObject {
     }
 
     static let minuteRange = 1...180
+    static let cycleLength = 4
     static let defaultBackgroundVolume = 0.35
 
     @Published private(set) var phase: Phase
@@ -242,6 +243,8 @@ final class SessionTimer: ObservableObject {
     @Published private(set) var running = false
     @Published private(set) var started = false
     @Published private(set) var completedPhase: Phase?
+    @Published private(set) var dailyCount = 0
+    @Published private(set) var cycleIndex = 1
     @Published private var durations: [Phase: Int]
     @Published var backgroundSounds: [AppleBackgroundSound]
     @Published var backgroundSoundID: String {
@@ -300,6 +303,7 @@ final class SessionTimer: ObservableObject {
         let savedVolume = preferences.object(forKey: "\(prefix)Volume") as? Double
         self.backgroundVolume = Self.clampVolume(savedVolume ?? Self.defaultBackgroundVolume)
 
+        loadDailyStats()
         reset()
     }
 
@@ -313,6 +317,10 @@ final class SessionTimer: ObservableObject {
     }
     private var backgroundSoundKey: String { "\(backgroundPrefix)Sound" }
     private var backgroundVolumeKey: String { "\(backgroundPrefix)Volume" }
+    private var dailyPrefix: String { isMeditation ? "meditation" : "pomodoro" }
+    private var dailyCountKey: String { "\(dailyPrefix)DailyCount" }
+    private var dailyDateKey: String { "\(dailyPrefix)DailyDate" }
+    private var cycleIndexKey: String { "pomodoroCycleIndex" }
 
     var selectedBackgroundSound: AppleBackgroundSound {
         backgroundSounds.first { $0.id == backgroundSoundID } ?? .off
@@ -348,6 +356,7 @@ final class SessionTimer: ObservableObject {
 
     func start(now: Date = .now) {
         guard !running else { return }
+        ensureToday(now: now)
         if previewingSound {
             previewingSound = false
         }
@@ -426,6 +435,9 @@ final class SessionTimer: ObservableObject {
         if remaining == 0 {
             let finished = phase
             let next = phase.next
+            if finished == .focus || finished == .meditation {
+                recordCompletion(for: finished, now: now)
+            }
             phase = next
             reset()
             completedPhase = finished
@@ -434,6 +446,63 @@ final class SessionTimer: ObservableObject {
                 onRestStarted?()
             }
         }
+    }
+
+    func refreshDailyStatsIfNeeded(now: Date = .now) {
+        ensureToday(now: now)
+    }
+
+    private func loadDailyStats(now: Date = .now) {
+        let today = Self.dayKey(for: now)
+        let savedDate = preferences.string(forKey: dailyDateKey)
+        if savedDate == today {
+            dailyCount = max(0, preferences.integer(forKey: dailyCountKey))
+            if !isMeditation {
+                let savedCycle = preferences.integer(forKey: cycleIndexKey)
+                cycleIndex = (1...Self.cycleLength).contains(savedCycle) ? savedCycle : 1
+            } else {
+                cycleIndex = 1
+            }
+        } else {
+            dailyCount = 0
+            cycleIndex = 1
+            preferences.set(today, forKey: dailyDateKey)
+            preferences.set(0, forKey: dailyCountKey)
+            if !isMeditation {
+                preferences.set(1, forKey: cycleIndexKey)
+            }
+        }
+    }
+
+    private func ensureToday(now: Date = .now) {
+        let today = Self.dayKey(for: now)
+        guard preferences.string(forKey: dailyDateKey) != today else { return }
+        dailyCount = 0
+        cycleIndex = 1
+        preferences.set(today, forKey: dailyDateKey)
+        preferences.set(0, forKey: dailyCountKey)
+        if !isMeditation {
+            preferences.set(1, forKey: cycleIndexKey)
+        }
+    }
+
+    private func recordCompletion(for finished: Phase, now: Date) {
+        ensureToday(now: now)
+        dailyCount += 1
+        preferences.set(dailyCount, forKey: dailyCountKey)
+        if finished == .focus {
+            cycleIndex = cycleIndex >= Self.cycleLength ? 1 : cycleIndex + 1
+            preferences.set(cycleIndex, forKey: cycleIndexKey)
+        }
+    }
+
+    private static func dayKey(for date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.calendar = Calendar.autoupdatingCurrent
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone.autoupdatingCurrent
+        formatter.dateFormat = "yyyy-MM-dd"
+        return formatter.string(from: date)
     }
 
     private func stop() {
@@ -492,12 +561,14 @@ struct SessionTimerPanel: View {
             }
         }
         .onAppear {
+            timer.refreshDailyStatsIfNeeded()
             timer.refreshBackgroundSounds()
         }
         .onDisappear {
             timer.stopSoundPreview()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            timer.refreshDailyStatsIfNeeded()
             timer.refreshBackgroundSounds()
         }
     }
@@ -513,6 +584,7 @@ struct SessionTimerPanel: View {
                         Text(timer.title)
                             .font(.headline)
                             .accessibilityAddTraits(.isHeader)
+                        dailyCountPill
                         if let statusText {
                             statusPill(statusText)
                         }
@@ -534,6 +606,10 @@ struct SessionTimerPanel: View {
 
             SessionDial(timer: timer)
                 .frame(maxWidth: .infinity)
+            if !timer.isMeditation {
+                cycleIndicator
+                    .frame(maxWidth: .infinity)
+            }
             reset
                 .frame(maxWidth: .infinity)
             Divider()
@@ -667,6 +743,65 @@ struct SessionTimerPanel: View {
         } else {
             label
                 .background(.white.opacity(0.10), in: Capsule())
+        }
+    }
+
+    @ViewBuilder
+    private var dailyCountPill: some View {
+        let label = HStack(spacing: 4) {
+            Image(systemName: "checkmark.circle.fill")
+                .font(.system(size: 9))
+                .foregroundStyle(Self.accent(for: displayedPhase))
+            Text("\(timer.dailyCount) today")
+                .font(.system(size: 10, weight: .medium))
+                .monospacedDigit()
+                .foregroundStyle(.white.opacity(0.88))
+        }
+        .padding(.horizontal, 7)
+        .padding(.vertical, 2.5)
+
+        if #available(macOS 26, *) {
+            label
+                .glassEffect(.regular.tint(.white.opacity(0.06)), in: Capsule())
+        } else {
+            label
+                .background(.white.opacity(0.08), in: Capsule())
+        }
+    }
+
+    @ViewBuilder
+    private var cycleIndicator: some View {
+        let focusAccent = Self.accent(for: .focus)
+        let row = HStack(spacing: 8) {
+            HStack(spacing: 5) {
+                ForEach(1...SessionTimer.cycleLength, id: \.self) { step in
+                    let isDone = step < timer.cycleIndex
+                    let isCurrent = step == timer.cycleIndex
+                    Circle()
+                        .fill(isDone ? focusAccent : (isCurrent ? focusAccent.opacity(0.45) : .white.opacity(0.18)))
+                        .overlay {
+                            if isCurrent {
+                                Circle()
+                                    .strokeBorder(focusAccent, lineWidth: 1.5)
+                            }
+                        }
+                        .frame(width: 7, height: 7)
+                }
+            }
+            Text("Cycle \(timer.cycleIndex)/\(SessionTimer.cycleLength)")
+                .font(.system(size: 10.5, weight: .medium))
+                .monospacedDigit()
+                .foregroundStyle(.white.opacity(0.82))
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 4)
+
+        if #available(macOS 26, *) {
+            row
+                .glassEffect(.regular.tint(.black.opacity(0.12)), in: Capsule())
+        } else {
+            row
+                .background(.white.opacity(0.07), in: Capsule())
         }
     }
 
@@ -926,19 +1061,42 @@ struct SessionTimerButton: View {
     @ObservedObject var timer: SessionTimer
     let action: () -> Void
 
+    private var buttonLabel: String {
+        if timer.isMeditation {
+            if timer.started {
+                return timer.dailyCount > 0 ? "\(timer.timeLabel) · \(timer.dailyCount)" : timer.timeLabel
+            }
+            return "\(timer.dailyCount)"
+        } else {
+            if timer.started {
+                return "\(timer.timeLabel) · \(timer.cycleIndex)/\(SessionTimer.cycleLength)"
+            }
+            return timer.dailyCount > 0 ? "\(timer.title) · \(timer.dailyCount)" : timer.title
+        }
+    }
+
+    private var helpSummary: String {
+        if timer.isMeditation {
+            let base = timer.started ? "\(timer.phase.rawValue) · \(timer.timeLabel)" : "Open \(timer.title) timer"
+            return "\(base) · \(timer.dailyCount) today"
+        }
+        let base = timer.started ? "\(timer.phase.rawValue) · \(timer.timeLabel)" : "Open \(timer.title) timer"
+        return "\(base) · Cycle \(timer.cycleIndex)/\(SessionTimer.cycleLength) · \(timer.dailyCount) today"
+    }
+
     var body: some View {
         Button(action: action) {
-            if timer.isMeditation && !timer.started {
+            if timer.isMeditation && !timer.started && timer.dailyCount == 0 {
                 Image(systemName: timer.symbol)
             } else {
-                Label(timer.started ? timer.timeLabel : timer.title, systemImage: timer.symbol)
+                Label(buttonLabel, systemImage: timer.symbol)
                     .monospacedDigit()
             }
         }
         .buttonStyle(.plain)
         .accessibilityLabel("Open \(timer.title) timer")
-        .accessibilityValue(timer.started ? timer.timeLabel : "")
-        .help(timer.started ? "\(timer.phase.rawValue) · \(timer.timeLabel)" : "Open \(timer.title) timer")
+        .accessibilityValue(timer.started ? buttonLabel : "\(timer.dailyCount) today")
+        .help(helpSummary)
     }
 }
 

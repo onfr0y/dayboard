@@ -438,7 +438,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard let screen = agendaPanel?.screen ?? NSScreen.screens.first else { return nil }
         let usable = screen.visibleFrame
         let width = min(340, usable.width - 48)
-        let height = min(timer.isMeditation ? 448 : 552, usable.height - 48)
+        let height = min(timer.isMeditation ? 448 : 576, usable.height - 48)
         let right = usable.maxX - width - 24
         let left = max(usable.minX + 24, right - width - 16)
         return NSRect(x: timer.isMeditation ? left : right, y: usable.minY + 24, width: width, height: height)
