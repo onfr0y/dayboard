@@ -933,68 +933,59 @@ private struct SessionDial: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var feedbackCount = SwiftUI.State<Int>(wrappedValue: 0)
 
-    private let diameter: CGFloat = 176
     private var displayedPhase: SessionTimer.Phase { timer.completedPhase ?? timer.phase }
     private var accent: Color { SessionTimerPanel.accent(for: displayedPhase) }
-    private var symbol: String {
-        if finished { return "checkmark" }
-        switch displayedPhase {
-        case .focus: return "timer"
-        case .rest: return "cup.and.saucer"
-        case .meditation: return "leaf"
-        }
-    }
     private var holdHint: String {
+        if let phase = timer.completedPhase {
+            return phase == .meditation ? "Complete · Hold to start" : "\(phase.completionLabel) · Hold to start"
+        }
         if timer.running { return "Hold to pause" }
         return timer.started ? "Hold to resume" : "Hold to start"
     }
 
     private var finished: Bool { timer.completedPhase != nil }
     private var remaining: Int { finished ? 0 : timer.seconds }
-    private var progress: Double { 1 - Double(remaining) / Double(timer.sessionSeconds) }
+    private var progress: Double {
+        guard timer.sessionSeconds > 0 else { return 0 }
+        return min(1, max(0, 1 - Double(remaining) / Double(timer.sessionSeconds)))
+    }
 
     var body: some View {
-        ZStack {
-            Circle()
-                .fill(.black.opacity(0.18))
-            Circle()
-                .strokeBorder(.white.opacity(0.16), lineWidth: 1)
+        VStack(spacing: 12) {
+            Text(finished ? "00:00" : timer.timeLabel)
+                .font(.system(size: 62, weight: .ultraLight, design: .rounded))
+                .monospacedDigit()
+                .foregroundStyle(.white)
+                .contentTransition(.numericText(countsDown: true))
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: remaining)
 
-            ForEach(0..<60) { position in
-                let major = position.isMultiple(of: 5)
-                Capsule()
-                    .fill(.white.opacity(major ? 0.48 : 0.22))
-                    .frame(width: major ? 2 : 1, height: major ? 7 : 4)
-                    .offset(y: -(diameter / 2 - 10))
-                    .rotationEffect(.degrees(Double(position) * 6))
+            GeometryReader { proxy in
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(.white.opacity(0.14))
+                    Capsule()
+                        .fill(accent)
+                        .frame(width: max(0, proxy.size.width * progress))
+                        .animation(
+                            reduceMotion || !timer.running || progress == 0 ? nil : .linear(duration: 0.9),
+                            value: progress
+                        )
+                }
             }
+            .frame(height: 3)
+            .padding(.horizontal, 18)
 
-            Circle()
-                .strokeBorder(.white.opacity(0.10), lineWidth: 3)
-                .padding(21)
-            ZStack {
-                Circle()
-                    .trim(from: 0, to: progress)
-                    .stroke(accent, style: StrokeStyle(lineWidth: 3, lineCap: .round))
-                    .rotationEffect(.degrees(-90))
-                Circle()
-                    .fill(accent)
-                    .frame(width: 7, height: 7)
-                    .offset(y: -(diameter / 2 - 22.5))
-                    .rotationEffect(.degrees(progress * 360))
-            }
-            .padding(22.5)
-            .animation(reduceMotion || !timer.running || progress == 0 ? nil : .linear(duration: 0.9),
-                       value: progress)
-
-            dialCenter
-                .padding(31)
+            Text(holdHint)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(.white.opacity(0.58))
         }
-        .frame(width: diameter, height: diameter)
+        .padding(.vertical, 16)
+        .frame(maxWidth: .infinity)
+        .contentShape(Rectangle())
         .keyframeAnimator(initialValue: 1.0, trigger: feedbackCount.wrappedValue) { content, scale in
             content.scaleEffect(scale)
         } keyframes: { _ in
-            CubicKeyframe(0.96, duration: 0.08)
+            CubicKeyframe(0.97, duration: 0.08)
             CubicKeyframe(1.0, duration: 0.18)
         }
         .allowsHitTesting(false)
@@ -1019,43 +1010,6 @@ private struct SessionDial: View {
         timer.toggleRunning()
         NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
         if !reduceMotion { feedbackCount.wrappedValue += 1 }
-    }
-
-    @ViewBuilder
-    private var dialCenter: some View {
-        let labels = VStack(spacing: 4) {
-            Image(systemName: symbol)
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(accent)
-            Text(finished ? "00:00" : timer.timeLabel)
-                .font(.system(size: 32, weight: .light, design: .rounded))
-                .monospacedDigit()
-                .foregroundStyle(.white)
-                .contentTransition(.numericText(countsDown: true))
-                .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: remaining)
-            if let phase = timer.completedPhase {
-                Text(phase == .meditation ? "Complete" : phase.completionLabel)
-                    .font(.system(size: 10))
-                    .foregroundStyle(.white.opacity(0.9))
-            }
-            Text(holdHint)
-                .font(.system(size: 10))
-                .foregroundStyle(.white.opacity(0.68))
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .contentShape(Circle())
-
-        if #available(macOS 26, *) {
-            labels
-                .glassEffect(
-                    .regular.tint(accent.opacity(timer.running ? 0.18 : 0.08)).interactive(),
-                    in: Circle()
-                )
-        } else {
-            labels
-                .background(.white.opacity(0.055), in: Circle())
-                .overlay { Circle().strokeBorder(.white.opacity(0.12)) }
-        }
     }
 }
 

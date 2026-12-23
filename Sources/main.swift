@@ -438,7 +438,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard let screen = agendaPanel?.screen ?? NSScreen.screens.first else { return nil }
         let usable = screen.visibleFrame
         let width = min(340, usable.width - 48)
-        let height = min(timer.isMeditation ? 448 : 576, usable.height - 48)
+        let height = min(timer.isMeditation ? 416 : 532, usable.height - 48)
         let right = usable.maxX - width - 24
         let left = max(usable.minX + 24, right - width - 16)
         return NSRect(x: timer.isMeditation ? left : right, y: usable.minY + 24, width: width, height: height)
@@ -457,15 +457,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func applyLiquidGlass(to panel: DesktopPanel, cornerRadius: CGFloat = 28) {
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
         if #available(macOS 26, *), let content = panel.contentView {
             let glass = NSGlassEffectView(frame: content.frame)
             glass.cornerRadius = cornerRadius
             glass.style = .regular
             glass.appearance = NSAppearance(named: .darkAqua)
             glass.tintColor = NSColor(white: 0.22, alpha: 0.10)
+            glass.wantsLayer = true
+            glass.layer?.cornerRadius = cornerRadius
+            glass.layer?.masksToBounds = true
             content.autoresizingMask = [.width, .height]
             panel.contentView = glass
             glass.contentView = content
+            panel.hasShadow = false
+        } else {
+            panel.hasShadow = true
         }
     }
 
@@ -480,7 +488,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let panel = desktopPanel(title: title, level: .floating,
                                  content: SessionTimerPanel(timer: timer, dismiss: dismiss))
         applyLiquidGlass(to: panel, cornerRadius: 28)
-        panel.hasShadow = true
         panel.collectionBehavior = [.moveToActiveSpace, .ignoresCycle, .fullScreenNone]
         panel.onCancel = dismiss
         panel.setFrame(frame, display: true)
@@ -502,6 +509,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         recoverTimerPosition(panel, for: timer)
         panel.orderFrontRegardless()
         panel.makeKey()
+        panel.makeFirstResponder(nil)
     }
 
     private func recoverTimerPosition(_ panel: DesktopPanel, for timer: SessionTimer) {
