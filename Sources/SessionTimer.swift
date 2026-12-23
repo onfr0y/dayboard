@@ -1,5 +1,204 @@
 import AppKit
+import AVFoundation
 import SwiftUI
+
+struct AppleBackgroundSound: Identifiable, Hashable {
+    let id: String
+    let name: String
+    let files: [URL]
+
+    static let off = AppleBackgroundSound(id: "", name: "Off", files: [])
+
+    static let bundled: [AppleBackgroundSound] = {
+        guard let url = Bundle.main.url(forResource: "40HzBinauralBeats", withExtension: "m4a") else {
+            return []
+        }
+        return [AppleBackgroundSound(id: "Binaural40Hz", name: "40 Hz Focus", files: [url])]
+    }()
+
+    private static let assetRoots = [
+        "/System/Library/AssetsV2",
+        "/Library/Apple/System/Library/AssetsV2",
+        "/Library/AssetsV2",
+    ]
+
+    private static let assetDirectoryName = "com_apple_MobileAsset_ComfortSoundsAssets"
+
+    private static let audioExtensions: Set<String> = ["m4a", "wav", "caf", "aiff", "aif", "mp3", "aac"]
+
+    private static let knownDisplayNames: [(id: String, name: String)] = [
+        ("BrownNoise", "Dark Noise"),
+        ("PinkNoise", "Balanced Noise"),
+        ("WhiteNoise", "Bright Noise"),
+        ("Rain", "Rain"),
+        ("RainOnRoof", "Rain on Roof"),
+        ("Ocean", "Ocean"),
+        ("Stream", "Stream"),
+        ("Fire", "Fire"),
+        ("Night", "Night"),
+        ("QuietNight", "Quiet Night"),
+        ("Train", "Train"),
+    ]
+
+    private static let displayNameByID: [String: String] = Dictionary(
+        uniqueKeysWithValues: knownDisplayNames.map { ($0.id, $0.name) }
+    )
+
+    private static let sortOrderByID: [String: Int] = Dictionary(
+        uniqueKeysWithValues: knownDisplayNames.enumerated().map { ($0.element.id, $0.offset) }
+    )
+
+    static func installed() -> [AppleBackgroundSound] {
+        var results = bundled
+        var seenIDs = Set(results.map(\.id))
+        var systemSounds: [AppleBackgroundSound] = []
+        let fm = FileManager.default
+
+        for root in assetRoots {
+            let comfortDir = URL(fileURLWithPath: root, isDirectory: true)
+                .appendingPathComponent(assetDirectoryName, isDirectory: true)
+            guard let entries = try? fm.contentsOfDirectory(
+                at: comfortDir,
+                includingPropertiesForKeys: [.isDirectoryKey],
+                options: [.skipsHiddenFiles]
+            ) else { continue }
+
+            for entry in entries where entry.pathExtension == "asset" {
+                let infoURL = entry.appendingPathComponent("Info.plist")
+                guard let data = try? Data(contentsOf: infoURL),
+                      let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+                      let props = plist["MobileAssetProperties"] as? [String: Any],
+                      let soundID = props["SoundName"] as? String,
+                      !soundID.isEmpty,
+                      !seenIDs.contains(soundID)
+                else { continue }
+
+                let assetDataURL = entry.appendingPathComponent("AssetData", isDirectory: true)
+                guard let assetFiles = try? fm.contentsOfDirectory(
+                    at: assetDataURL,
+                    includingPropertiesForKeys: [.isRegularFileKey],
+                    options: [.skipsHiddenFiles]
+                ) else { continue }
+
+                let audioFiles = assetFiles
+                    .filter { audioExtensions.contains($0.pathExtension.lowercased()) }
+                    .sorted {
+                        $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending
+                    }
+                guard !audioFiles.isEmpty else { continue }
+
+                seenIDs.insert(soundID)
+                let displayName = displayNameByID[soundID] ?? fallbackDisplayName(for: soundID)
+                systemSounds.append(AppleBackgroundSound(id: soundID, name: displayName, files: audioFiles))
+            }
+        }
+
+        systemSounds.sort { lhs, rhs in
+            let leftRank = sortOrderByID[lhs.id] ?? Int.max
+            let rightRank = sortOrderByID[rhs.id] ?? Int.max
+            if leftRank != rightRank { return leftRank < rightRank }
+            return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+        }
+
+        results.append(contentsOf: systemSounds)
+        return results
+    }
+
+    private static func fallbackDisplayName(for identifier: String) -> String {
+        var spaced = ""
+        for scalar in identifier.unicodeScalars {
+            if CharacterSet.uppercaseLetters.contains(scalar), !spaced.isEmpty {
+                spaced.append(" ")
+            }
+            spaced.unicodeScalars.append(scalar)
+        }
+        return spaced
+    }
+}
+
+@MainActor
+final class SessionBackgroundAudio: NSObject, AVAudioPlayerDelegate {
+    private var player: AVAudioPlayer?
+    private var currentSound: AppleBackgroundSound?
+    private var targetVolume: Float = 0.35
+    private var lastURL: URL?
+
+    func play(_ sound: AppleBackgroundSound, volume: Double) {
+        guard !sound.files.isEmpty else {
+            stop()
+            return
+        }
+        let clamped = Self.clampVolume(volume)
+        if currentSound == sound, let player, player.isPlaying {
+            setVolume(volume)
+            return
+        }
+        stop()
+        currentSound = sound
+        targetVolume = clamped
+        startSegment(fadeIn: true)
+    }
+
+    func stop() {
+        player?.delegate = nil
+        player?.stop()
+        player = nil
+        currentSound = nil
+        lastURL = nil
+    }
+
+    func setVolume(_ volume: Double) {
+        let clamped = Self.clampVolume(volume)
+        targetVolume = clamped
+        player?.setVolume(clamped, fadeDuration: 0.15)
+    }
+
+    private func startSegment(fadeIn: Bool) {
+        guard let sound = currentSound, !sound.files.isEmpty else { return }
+
+        let url: URL
+        if sound.files.count == 1 {
+            url = sound.files[0]
+        } else {
+            let candidates = sound.files.filter { $0 != lastURL }
+            url = candidates.randomElement() ?? sound.files[0]
+        }
+        lastURL = url
+
+        guard let nextPlayer = try? AVAudioPlayer(contentsOf: url) else {
+            stop()
+            return
+        }
+
+        nextPlayer.delegate = self
+        nextPlayer.numberOfLoops = sound.files.count == 1 ? -1 : 0
+        nextPlayer.prepareToPlay()
+
+        player?.delegate = nil
+        player?.stop()
+        player = nextPlayer
+
+        if fadeIn {
+            nextPlayer.volume = 0
+            nextPlayer.play()
+            nextPlayer.setVolume(targetVolume, fadeDuration: 0.6)
+        } else {
+            nextPlayer.volume = targetVolume
+            nextPlayer.play()
+        }
+    }
+
+    nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        Task { @MainActor [weak self] in
+            guard let self, self.player === player, flag, self.currentSound != nil else { return }
+            self.startSegment(fadeIn: false)
+        }
+    }
+
+    private static func clampVolume(_ volume: Double) -> Float {
+        Float(min(1, max(0, volume)))
+    }
+}
 
 @MainActor
 final class SessionTimer: ObservableObject {
@@ -36,6 +235,7 @@ final class SessionTimer: ObservableObject {
     }
 
     static let minuteRange = 1...180
+    static let defaultBackgroundVolume = 0.35
 
     @Published private(set) var phase: Phase
     @Published private(set) var seconds = 25 * 60
@@ -43,7 +243,34 @@ final class SessionTimer: ObservableObject {
     @Published private(set) var started = false
     @Published private(set) var completedPhase: Phase?
     @Published private var durations: [Phase: Int]
+    @Published var backgroundSounds: [AppleBackgroundSound]
+    @Published var backgroundSoundID: String {
+        didSet {
+            guard backgroundSoundID != oldValue else { return }
+            preferences.set(backgroundSoundID, forKey: backgroundSoundKey)
+            if selectedBackgroundSound == .off && previewingSound {
+                previewingSound = false
+            }
+            onBackgroundAudioChanged?()
+        }
+    }
+    @Published var backgroundVolume: Double {
+        didSet {
+            let clamped = Self.clampVolume(backgroundVolume)
+            if backgroundVolume != clamped {
+                backgroundVolume = clamped
+                return
+            }
+            guard backgroundVolume != oldValue else { return }
+            preferences.set(backgroundVolume, forKey: backgroundVolumeKey)
+            onBackgroundAudioChanged?()
+        }
+    }
+    @Published var previewingSound = false
     private(set) var sessionSeconds = 25 * 60
+
+    var onRestStarted: (() -> Void)?
+    var onBackgroundAudioChanged: (() -> Void)?
 
     private let preferences: UserDefaults
     private let completion: () -> Void
@@ -60,6 +287,19 @@ final class SessionTimer: ObservableObject {
             let saved = preferences.object(forKey: phase.durationKey) as? Int
             return (phase, Self.clamp(saved ?? phase.defaultMinutes))
         })
+
+        let prefix = phase == .meditation ? "meditationAppleBackground" : "pomodoroAppleBackground"
+        let sounds = AppleBackgroundSound.installed()
+        self.backgroundSounds = sounds
+        let savedSoundID = preferences.string(forKey: "\(prefix)Sound") ?? AppleBackgroundSound.off.id
+        if savedSoundID == AppleBackgroundSound.off.id || sounds.contains(where: { $0.id == savedSoundID }) {
+            self.backgroundSoundID = savedSoundID
+        } else {
+            self.backgroundSoundID = AppleBackgroundSound.off.id
+        }
+        let savedVolume = preferences.object(forKey: "\(prefix)Volume") as? Double
+        self.backgroundVolume = Self.clampVolume(savedVolume ?? Self.defaultBackgroundVolume)
+
         reset()
     }
 
@@ -67,6 +307,23 @@ final class SessionTimer: ObservableObject {
     var title: String { isMeditation ? "Meditation" : "Pomodoro" }
     var symbol: String { isMeditation ? "leaf" : "timer" }
     var timeLabel: String { String(format: "%02d:%02d", seconds / 60, seconds % 60) }
+
+    private var backgroundPrefix: String {
+        isMeditation ? "meditationAppleBackground" : "pomodoroAppleBackground"
+    }
+    private var backgroundSoundKey: String { "\(backgroundPrefix)Sound" }
+    private var backgroundVolumeKey: String { "\(backgroundPrefix)Volume" }
+
+    var selectedBackgroundSound: AppleBackgroundSound {
+        backgroundSounds.first { $0.id == backgroundSoundID } ?? .off
+    }
+
+    var activeBackgroundSound: (sound: AppleBackgroundSound, volume: Double)? {
+        guard running || previewingSound else { return nil }
+        let sound = selectedBackgroundSound
+        guard sound != .off, !sound.files.isEmpty else { return nil }
+        return (sound, backgroundVolume)
+    }
 
     func minutes(for phase: Phase) -> Int {
         durations[phase] ?? phase.defaultMinutes
@@ -91,6 +348,9 @@ final class SessionTimer: ObservableObject {
 
     func start(now: Date = .now) {
         guard !running else { return }
+        if previewingSound {
+            previewingSound = false
+        }
         deadline = now.addingTimeInterval(timeLeft)
         completedPhase = nil
         started = true
@@ -106,6 +366,7 @@ final class SessionTimer: ObservableObject {
         }
         ticker = timer
         RunLoop.main.add(timer, forMode: .common)
+        onBackgroundAudioChanged?()
     }
 
     func pause(now: Date = .now) {
@@ -123,6 +384,40 @@ final class SessionTimer: ObservableObject {
         timeLeft = TimeInterval(seconds)
     }
 
+    func skipRest() {
+        guard !isMeditation else { return }
+        phase = .focus
+        reset()
+    }
+
+    func refreshBackgroundSounds(_ sounds: [AppleBackgroundSound]? = nil) {
+        let updated = sounds ?? AppleBackgroundSound.installed()
+        if backgroundSounds != updated {
+            backgroundSounds = updated
+        }
+        if backgroundSoundID != AppleBackgroundSound.off.id,
+           !updated.contains(where: { $0.id == backgroundSoundID }) {
+            backgroundSoundID = AppleBackgroundSound.off.id
+        }
+    }
+
+    func toggleSoundPreview() {
+        if previewingSound {
+            stopSoundPreview()
+            return
+        }
+        let sound = selectedBackgroundSound
+        guard sound != .off, !sound.files.isEmpty else { return }
+        previewingSound = true
+        onBackgroundAudioChanged?()
+    }
+
+    func stopSoundPreview() {
+        guard previewingSound else { return }
+        previewingSound = false
+        onBackgroundAudioChanged?()
+    }
+
     func update(now: Date = .now) {
         guard let deadline else { return }
         timeLeft = max(0, deadline.timeIntervalSince(now))
@@ -130,26 +425,42 @@ final class SessionTimer: ObservableObject {
         if seconds != remaining { seconds = remaining }
         if remaining == 0 {
             let finished = phase
-            phase = phase.next
+            let next = phase.next
+            phase = next
             reset()
             completedPhase = finished
             completion()
+            if finished == .focus && next == .rest {
+                onRestStarted?()
+            }
         }
     }
 
     private func stop() {
+        let wasRunning = running
         ticker?.invalidate()
         ticker = nil
         deadline = nil
         running = false
+        if wasRunning {
+            onBackgroundAudioChanged?()
+        }
     }
 
     private static func clamp(_ minutes: Int) -> Int {
         min(Self.minuteRange.upperBound, max(Self.minuteRange.lowerBound, minutes))
     }
+
+    private static func clampVolume(_ volume: Double) -> Double {
+        min(1, max(0, volume))
+    }
 }
 
 struct SessionTimerPanel: View {
+    private static let appleBackgroundSoundsSettingsURL = URL(
+        string: "x-apple.systempreferences:com.apple.Accessibility-Settings.extension?Audio"
+    )!
+
     @ObservedObject var timer: SessionTimer
     let dismiss: () -> Void
     @Namespace private var glassNamespace
@@ -170,18 +481,29 @@ struct SessionTimerPanel: View {
     }
 
     var body: some View {
-        if #available(macOS 26, *) {
-            GlassEffectContainer(spacing: 12) {
+        Group {
+            if #available(macOS 26, *) {
+                GlassEffectContainer(spacing: 12) {
+                    content
+                }
+            } else {
                 content
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 28))
             }
-        } else {
-            content
-                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 28))
+        }
+        .onAppear {
+            timer.refreshBackgroundSounds()
+        }
+        .onDisappear {
+            timer.stopSoundPreview()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            timer.refreshBackgroundSounds()
         }
     }
 
     private var content: some View {
-        VStack(alignment: .leading, spacing: 13) {
+        VStack(alignment: .leading, spacing: 11) {
             HStack {
                 ZStack(alignment: .leading) {
                     PanelDragRegion()
@@ -225,14 +547,101 @@ struct SessionTimerPanel: View {
             }
             if timer.started && !timer.isMeditation {
                 Text("New lengths apply on reset or next session.")
-                    .font(.system(size: 11))
+                    .font(.system(size: 10))
                     .foregroundStyle(.secondary)
             }
+            backgroundSoundSection
         }
-        .padding(22)
+        .padding(20)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .foregroundStyle(.white)
         .environment(\.colorScheme, .dark)
+    }
+
+    @ViewBuilder
+    private var backgroundSoundSection: some View {
+        let hasSound = timer.selectedBackgroundSound != .off
+        let sectionContent = VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Text("Background sound")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.white.opacity(0.88))
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Picker("Background sound", selection: $timer.backgroundSoundID) {
+                    Text("Off").tag(AppleBackgroundSound.off.id)
+                    ForEach(timer.backgroundSounds) { sound in
+                        Text(sound.name).tag(sound.id)
+                    }
+                }
+                .pickerStyle(.menu)
+                .labelsHidden()
+                .controlSize(.small)
+                .frame(maxWidth: 132)
+                .accessibilityLabel("Background sound")
+
+                Button {
+                    timer.toggleSoundPreview()
+                } label: {
+                    Image(systemName: timer.previewingSound ? "stop.fill" : "play.fill")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(.white)
+                }
+                .modifier(SessionTimerGlassChrome(height: 24, circular: true, prominent: timer.previewingSound))
+                .disabled(!hasSound)
+                .opacity(hasSound ? 1 : 0.45)
+                .accessibilityLabel(timer.previewingSound ? "Stop sound preview" : "Preview background sound")
+                .help(timer.previewingSound ? "Stop sound preview" : "Preview background sound")
+            }
+
+            HStack(spacing: 8) {
+                Image(systemName: "speaker.fill")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.white.opacity(hasSound ? 0.65 : 0.35))
+                    .accessibilityHidden(true)
+                Slider(value: $timer.backgroundVolume, in: 0...1)
+                    .controlSize(.small)
+                    .tint(Self.accent(for: displayedPhase))
+                    .disabled(!hasSound)
+                    .accessibilityLabel("Background volume")
+                Image(systemName: "speaker.wave.3.fill")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.white.opacity(hasSound ? 0.65 : 0.35))
+                    .accessibilityHidden(true)
+            }
+
+            Button {
+                NSWorkspace.shared.open(Self.appleBackgroundSoundsSettingsURL)
+            } label: {
+                HStack(spacing: 4) {
+                    Text("Open Apple’s Background Sounds settings")
+                        .font(.system(size: 10.5))
+                    Image(systemName: "arrow.up.forward")
+                        .font(.system(size: 9, weight: .medium))
+                }
+                .foregroundStyle(.white.opacity(0.66))
+            }
+            .buttonStyle(.plain)
+            .help("Open Apple’s Background Sounds settings")
+        }
+        .padding(.horizontal, 11)
+        .padding(.vertical, 9)
+
+        if #available(macOS 26, *) {
+            sectionContent
+                .glassEffect(
+                    .regular.tint(.black.opacity(0.14)),
+                    in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                )
+        } else {
+            sectionContent
+                .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .strokeBorder(.white.opacity(0.12), lineWidth: 1)
+                        .allowsHitTesting(false)
+                }
+        }
     }
 
     @ViewBuilder

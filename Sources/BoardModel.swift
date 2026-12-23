@@ -22,6 +22,9 @@ final class BoardModel: ObservableObject {
     @Published var habitsCollapsed = UserDefaults.standard.bool(forKey: "habitsCollapsed") {
         didSet { UserDefaults.standard.set(habitsCollapsed, forKey: "habitsCollapsed") }
     }
+    @Published var desktopBoardHidden = UserDefaults.standard.bool(forKey: "desktopBoardHidden") {
+        didSet { UserDefaults.standard.set(desktopBoardHidden, forKey: "desktopBoardHidden") }
+    }
     @Published var habitProblem: String?
     @Published private(set) var pendingCheckIns: [PendingCheckIn] = []
     @Published private(set) var checkInProblem: String?
@@ -299,6 +302,11 @@ final class BoardModel: ObservableObject {
             journalStatus = .unchecked
             return nil
         }
+    }
+
+    func setDesktopBoardHidden(_ hidden: Bool) {
+        guard desktopBoardHidden != hidden else { return }
+        desktopBoardHidden = hidden
     }
 
     func setLaunchAtLogin(_ enabled: Bool) {

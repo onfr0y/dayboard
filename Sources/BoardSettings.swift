@@ -8,6 +8,7 @@ struct BoardSettings: View {
     @ObservedObject var schedule: ScheduleModel
     @ObservedObject var displayCorners: DisplayCorners
     let setRoundedDisplayCorners: (Bool) -> Void
+    var setDesktopBoardHidden: (Bool) -> Void = { _ in }
 
     var body: some View {
         Form {
@@ -84,6 +85,12 @@ struct BoardSettings: View {
                 if let checkInProblem = model.checkInProblem { Text(checkInProblem).foregroundStyle(.red) }
             }
             Section("Desktop") {
+                Toggle("Show desktop board", isOn: Binding(
+                    get: { !model.desktopBoardHidden },
+                    set: { setDesktopBoardHidden(!$0) }
+                ))
+                Text("Toggle the desktop overlay anytime with ⌃⌥D or from the menu bar.")
+                    .foregroundStyle(.secondary)
                 Toggle(DisplayCorners.menuTitle, isOn: Binding(
                     get: { displayCorners.enabled },
                     set: setRoundedDisplayCorners

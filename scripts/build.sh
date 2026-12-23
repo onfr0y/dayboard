@@ -3,8 +3,8 @@ set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
 output="${1:-$root/dist}"
-version="${DAYBOARD_VERSION:-1.9.1}"
-build_number="${DAYBOARD_BUILD_NUMBER:-22}"
+version="${DAYBOARD_VERSION:-1.13.2}"
+build_number="${DAYBOARD_BUILD_NUMBER:-33}"
 architecture="${DAYBOARD_ARCH:-$(uname -m)}"
 case "$architecture" in
     arm64|x86_64) ;;
@@ -23,6 +23,8 @@ xcrun swiftc -O -target "$architecture-apple-macosx14.0" \
     "$root"/Sources/*.swift -o "$app/Contents/MacOS/Dayboard"
 cp -X "$root/Resources/Info.plist" "$app/Contents/Info.plist"
 cp -X "$root/Resources/Dayboard.icns" "$app/Contents/Resources/Dayboard.icns"
+cp -X "$root/Resources/40HzBinauralBeats.m4a" "$app/Contents/Resources/40HzBinauralBeats.m4a"
+cp -X "$root/Resources/BreakWoop.wav" "$app/Contents/Resources/BreakWoop.wav"
 plutil -replace CFBundleShortVersionString -string "$version" "$app/Contents/Info.plist"
 plutil -replace CFBundleVersion -string "$build_number" "$app/Contents/Info.plist"
 codesign --force --sign - "$app"

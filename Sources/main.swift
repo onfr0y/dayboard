@@ -1,9 +1,13 @@
 import AppKit
+import Carbon
 import ServiceManagement
 import SwiftUI
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    private static let toggleBoardHotKeySignature: OSType = 0x44425244 // 'DBRD'
+    private static let toggleBoardHotKeyID: UInt32 = 1
+
     private var model: BoardModel!
     private var schedule: ScheduleModel!
     private var calendarPanel: DesktopPanel!
@@ -16,15 +20,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let meditation = SessionTimer(phase: .meditation) { [chime = NSSound(named: "Glass")] in
         if chime?.play() != true { NSSound.beep() }
     }
-    private var screenBreakPanel: DesktopPanel?
-    private let screenBreak = ScreenBreakManager()
+    private let backgroundAudio = SessionBackgroundAudio()
+    private var screenBreak: ScreenBreakController!
+    private var canapeOcclusion: CanapeOcclusion!
     private let displayCorners = DisplayCorners()
     private var settings: NSWindow?
     private var eventEditorWindow: NSWindow?
     private var statusItem: NSStatusItem!
     private var visibilityItem: NSMenuItem!
-    private var screenBreakItem: NSMenuItem!
     private var displayCornersItem: NSMenuItem!
+    private var toggleBoardHotKey: EventHotKeyRef?
+    private var hotKeyHandler: EventHandlerRef?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let args = ProcessInfo.processInfo.arguments
@@ -42,6 +48,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         schedule = ScheduleModel(seed: calendarSeed, month: model.month, calendar: model.calendar)
         schedule.observeNotionTasks(model)
         schedule.startLiveRefresh()
+
+        screenBreak = ScreenBreakController { [weak self] in
+            guard let self else { return false }
+            return self.pomodoro.running || self.meditation.running
+        }
+        pomodoro.onRestStarted = { [weak self] in
+            guard let self else { return }
+            self.screenBreak.startPomodoroBreak(self.pomodoro)
+        }
+        pomodoro.onBackgroundAudioChanged = { [weak self] in
+            self?.refreshBackgroundAudio(changed: self?.pomodoro)
+        }
+        meditation.onBackgroundAudioChanged = { [weak self] in
+            self?.refreshBackgroundAudio(changed: self?.meditation)
+        }
+
         let widgetLevel = NSWindow.Level(rawValue: NSWindow.Level.normal.rawValue - 1)
         calendarPanel = desktopPanel(title: "Dayboard Calendar", level: widgetLevel,
                                      content: CalendarWidget(model: model, schedule: schedule) { [weak self] in
@@ -49,26 +71,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         })
         agendaPanel = desktopPanel(title: "Dayboard Agenda", level: widgetLevel,
                                    content: AgendaWidget(model: model, schedule: schedule, pomodoro: pomodoro,
-                                                         meditation: meditation,
+                                                         meditation: meditation, screenBreak: screenBreak,
                                                          openPomodoro: { [weak self] in self?.showPomodoro() },
                                                          openMeditation: { [weak self] in self?.showMeditation() },
+                                                         hideBoard: { [weak self] in self?.setDesktopBoardHidden(true) },
                                                          openSettings: { [weak self] in self?.showSettings() },
                                                          editEvent: { [weak self] in self?.showEventEditor($0, on: $1) }))
         positionPanel()
-        showBoard()
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         statusItem.button?.image = NSImage(systemSymbolName: "calendar", accessibilityDescription: "Dayboard")
         statusItem.button?.toolTip = "Dayboard"
         let menu = NSMenu()
-        visibilityItem = menu.addItem(withTitle: "Hide Desktop Board", action: #selector(toggleBoard), keyEquivalent: "")
+        visibilityItem = menu.addItem(withTitle: "Hide Desktop Board", action: #selector(toggleBoard), keyEquivalent: "d")
+        visibilityItem.keyEquivalentModifierMask = [.control, .option]
         menu.addItem(withTitle: "Show Calendar Timeline", action: #selector(showTimeline), keyEquivalent: "")
         menu.addItem(withTitle: "New Calendar Event…", action: #selector(newEvent), keyEquivalent: "n")
         menu.addItem(withTitle: "Show Pomodoro Timer", action: #selector(showPomodoro), keyEquivalent: "")
         menu.addItem(withTitle: "Show Meditation Timer", action: #selector(showMeditation), keyEquivalent: "")
-        menu.addItem(withTitle: "Show Screen Break", action: #selector(showScreenBreak), keyEquivalent: "")
-        screenBreakItem = menu.addItem(withTitle: screenBreak.menuTitle,
-                                       action: #selector(toggleScreenBreakReminders), keyEquivalent: "")
+        let screenBreakOptionsItem = NSMenuItem(title: "Screen break options", action: nil, keyEquivalent: "")
+        screenBreakOptionsItem.submenu = screenBreak.settingsMenu()
+        menu.addItem(screenBreakOptionsItem)
+        menu.addItem(.separator())
+        menu.addItem(withTitle: ObsidianVault.vowwed.menuTitle, action: #selector(openVowwedVault), keyEquivalent: "")
+        menu.addItem(withTitle: ObsidianVault.knowledge.menuTitle, action: #selector(openKnowledgeVault), keyEquivalent: "")
+        menu.addItem(.separator())
         menu.addItem(withTitle: "Refresh Dayboard", action: #selector(refresh), keyEquivalent: "r")
         menu.addItem(withTitle: "Connect Mac Calendar…", action: #selector(connectCalendar), keyEquivalent: "")
         menu.addItem(withTitle: "Switch Text Colour", action: #selector(switchTextColour), keyEquivalent: "")
@@ -77,12 +104,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         menu.addItem(.separator())
         menu.addItem(withTitle: "Settings…", action: #selector(showSettings), keyEquivalent: ",")
         menu.addItem(withTitle: "Quit Dayboard", action: #selector(quit), keyEquivalent: "q")
-        for item in menu.items { item.target = self }
+        for item in menu.items where item.action != nil { item.target = self }
         statusItem.menu = menu
-        screenBreak.onDue = { [weak self] in self?.presentScreenBreak() }
-        screenBreak.onEnabledChanged = { [weak self] _ in self?.updateScreenBreakMenu() }
-        updateScreenBreakMenu()
+
+        applyBoardVisibility()
+        registerBoardHotKey()
         screenBreak.start()
+        canapeOcclusion = CanapeOcclusion { [weak self] in
+            guard let self else { return [] }
+            return [self.calendarPanel, self.agendaPanel].compactMap { $0 }
+        }
+        canapeOcclusion.start()
         updateDisplayCornersMenu()
         displayCorners.refresh()
 
@@ -92,13 +124,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         model.start()
     }
 
+    func applicationWillTerminate(_ notification: Notification) {
+        unregisterBoardHotKey()
+        canapeOcclusion?.stop()
+        screenBreak?.stop()
+        pomodoro.stopSoundPreview()
+        meditation.stopSoundPreview()
+        backgroundAudio.stop()
+    }
+
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if calendarPanel != nil && !calendarPanel.isVisible { toggleBoard() }
+        if calendarPanel != nil && model.desktopBoardHidden { setDesktopBoardHidden(false) }
         return false
     }
 
     func applicationDidChangeScreenParameters(_ notification: Notification) {
         displayCorners.refresh()
+        screenBreak?.displaysChanged()
         positionPanel()
         if let timelinePanel, timelinePanel.isVisible {
             timelinePanel.stopReveal()
@@ -110,9 +152,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         if let meditationPanel, meditationPanel.isVisible {
             recoverTimerPosition(meditationPanel, for: meditation)
-        }
-        if let screenBreakPanel, screenBreakPanel.isVisible {
-            recoverScreenBreakPosition(screenBreakPanel)
         }
     }
 
@@ -149,18 +188,101 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         agendaPanel.orderFrontRegardless()
     }
 
-    @objc private func toggleBoard() {
-        if calendarPanel.isVisible {
+    private func setDesktopBoardHidden(_ hidden: Bool) {
+        model.setDesktopBoardHidden(hidden)
+        applyBoardVisibility()
+    }
+
+    private func applyBoardVisibility() {
+        if model.desktopBoardHidden {
             closeTimeline()
+            pomodoro.stopSoundPreview()
+            meditation.stopSoundPreview()
             pomodoroPanel?.orderOut(nil)
             meditationPanel?.orderOut(nil)
-            screenBreakPanel?.orderOut(nil)
             calendarPanel.orderOut(nil)
             agendaPanel.orderOut(nil)
-            visibilityItem.title = "Show Desktop Board"
+            visibilityItem?.title = "Show Desktop Board"
         } else {
             showBoard()
-            visibilityItem.title = "Hide Desktop Board"
+            visibilityItem?.title = "Hide Desktop Board"
+        }
+    }
+
+    @objc private func toggleBoard() {
+        setDesktopBoardHidden(!model.desktopBoardHidden)
+    }
+
+    private func registerBoardHotKey() {
+        var eventSpec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+        let userData = Unmanaged.passUnretained(self).toOpaque()
+        let installStatus = InstallEventHandler(
+            GetApplicationEventTarget(),
+            { _, event, userData in
+                guard let event, let userData else { return OSStatus(eventNotHandledErr) }
+                var hotKeyID = EventHotKeyID()
+                let status = GetEventParameter(
+                    event,
+                    EventParamName(kEventParamDirectObject),
+                    EventParamType(typeEventHotKeyID),
+                    nil,
+                    MemoryLayout<EventHotKeyID>.size,
+                    nil,
+                    &hotKeyID
+                )
+                guard status == noErr,
+                      hotKeyID.signature == AppDelegate.toggleBoardHotKeySignature,
+                      hotKeyID.id == AppDelegate.toggleBoardHotKeyID else {
+                    return OSStatus(eventNotHandledErr)
+                }
+                let delegate = Unmanaged<AppDelegate>.fromOpaque(userData).takeUnretainedValue()
+                Task { @MainActor in
+                    delegate.toggleBoard()
+                }
+                return noErr
+            },
+            1,
+            &eventSpec,
+            userData,
+            &hotKeyHandler
+        )
+        guard installStatus == noErr else { return }
+        let hotKeyID = EventHotKeyID(signature: Self.toggleBoardHotKeySignature, id: Self.toggleBoardHotKeyID)
+        RegisterEventHotKey(
+            UInt32(kVK_ANSI_D),
+            UInt32(controlKey | optionKey),
+            hotKeyID,
+            GetApplicationEventTarget(),
+            0,
+            &toggleBoardHotKey
+        )
+    }
+
+    private func unregisterBoardHotKey() {
+        if let toggleBoardHotKey {
+            UnregisterEventHotKey(toggleBoardHotKey)
+            self.toggleBoardHotKey = nil
+        }
+        if let hotKeyHandler {
+            RemoveEventHandler(hotKeyHandler)
+            self.hotKeyHandler = nil
+        }
+    }
+
+    private func refreshBackgroundAudio(changed: SessionTimer? = nil) {
+        if let changed, changed.previewingSound {
+            let other = changed.isMeditation ? pomodoro : meditation
+            if other.previewingSound {
+                other.stopSoundPreview()
+            }
+        }
+        let active = changed?.activeBackgroundSound
+            ?? pomodoro.activeBackgroundSound
+            ?? meditation.activeBackgroundSound
+        if let active {
+            backgroundAudio.play(active.sound, volume: active.volume)
+        } else {
+            backgroundAudio.stop()
         }
     }
 
@@ -316,18 +438,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard let screen = agendaPanel?.screen ?? NSScreen.screens.first else { return nil }
         let usable = screen.visibleFrame
         let width = min(340, usable.width - 48)
-        let height = min(timer.isMeditation ? 370 : 474, usable.height - 48)
+        let height = min(timer.isMeditation ? 448 : 552, usable.height - 48)
         let right = usable.maxX - width - 24
         let left = max(usable.minX + 24, right - width - 16)
         return NSRect(x: timer.isMeditation ? left : right, y: usable.minY + 24, width: width, height: height)
     }
 
     @objc private func showPomodoro() {
+        pomodoro.refreshBackgroundSounds()
         if pomodoroPanel == nil { pomodoroPanel = makeTimerPanel(for: pomodoro) }
         showTimerPanel(pomodoroPanel, for: pomodoro)
     }
 
     @objc private func showMeditation() {
+        meditation.refreshBackgroundSounds()
         if meditationPanel == nil { meditationPanel = makeTimerPanel(for: meditation) }
         showTimerPanel(meditationPanel, for: meditation)
     }
@@ -345,80 +469,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    private func screenBreakFrame() -> NSRect? {
-        guard let screen = agendaPanel?.screen ?? NSScreen.screens.first else { return nil }
-        let usable = screen.visibleFrame
-        let width = min(340, usable.width - 48)
-        let height = min(432, usable.height - 48)
-        return NSRect(x: usable.midX - width / 2, y: usable.midY - height / 2, width: width, height: height)
-    }
-
-    @objc private func showScreenBreak() {
-        presentScreenBreak()
-    }
-
-    private func presentScreenBreak() {
-        if screenBreakPanel == nil { screenBreakPanel = makeScreenBreakPanel() }
-        guard let panel = screenBreakPanel else { return }
-        recoverScreenBreakPosition(panel)
-        panel.orderFrontRegardless()
-        panel.makeKey()
-    }
-
-    private func makeScreenBreakPanel() -> DesktopPanel? {
-        guard let frame = screenBreakFrame() else { return nil }
-        let title = "Dayboard Screen Break"
-        let dismiss: () -> Void = { [weak self] in
-            self?.screenBreakPanel?.orderOut(nil)
-        }
-        let panel = desktopPanel(title: title, level: .floating,
-                                 content: ScreenBreakPanelView(manager: screenBreak, dismiss: dismiss))
-        applyLiquidGlass(to: panel, cornerRadius: 28)
-        panel.hasShadow = true
-        panel.collectionBehavior = [.moveToActiveSpace, .ignoresCycle, .fullScreenNone]
-        panel.onCancel = { [weak self] in
-            self?.screenBreak.dismiss()
-            dismiss()
-        }
-        panel.setFrame(frame, display: true)
-        panel.isMovable = true
-        panel.setFrameAutosaveName(title)
-        if panel.setFrameUsingName(title), panel.frame.size != frame.size {
-            var restored = NSRect(origin: panel.frame.origin, size: frame.size)
-            if let screen = panel.screen {
-                let visible = screen.visibleFrame
-                restored.origin.y = max(visible.minY, min(restored.minY, visible.maxY - restored.height))
-            }
-            panel.setFrame(restored, display: true)
-        }
-        return panel
-    }
-
-    private func recoverScreenBreakPosition(_ panel: DesktopPanel) {
-        let dragArea = NSRect(x: panel.frame.minX + 22, y: panel.frame.maxY - 48,
-                              width: panel.frame.width - 80, height: 26)
-        let titleVisible = NSScreen.screens.contains { screen in
-            let visible = dragArea.intersection(screen.visibleFrame)
-            return visible.width >= 44 && visible.height >= 12
-        }
-        if !titleVisible, let fallback = screenBreakFrame() {
-            panel.setFrame(fallback, display: true)
-        }
-    }
-
-    @objc private func toggleScreenBreakReminders() {
-        screenBreak.toggleEnabled()
-        updateScreenBreakMenu()
-    }
-
-    private func updateScreenBreakMenu() {
-        screenBreakItem?.state = screenBreak.enabled ? .on : .off
-    }
-
     private func makeTimerPanel(for timer: SessionTimer) -> DesktopPanel? {
         guard let frame = timerFrame(for: timer) else { return nil }
         let title = "Dayboard \(timer.title)"
         let dismiss: () -> Void = { [weak self] in
+            timer.stopSoundPreview()
             let panel = timer.isMeditation ? self?.meditationPanel : self?.pomodoroPanel
             panel?.orderOut(nil)
         }
@@ -461,6 +516,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
+    @objc private func openVowwedVault() { ObsidianVault.vowwed.open() }
+    @objc private func openKnowledgeVault() { ObsidianVault.knowledge.open() }
+
     @objc private func refresh() {
         schedule.refreshFromSources()
         if model.connected {
@@ -473,7 +531,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc private func woke() {
         pomodoro.update()
         meditation.update()
-        screenBreak.handleWake()
+        screenBreak?.resetAfterAway()
         model.rollDate()
         schedule.refresh()
         Task { await model.refresh() }
@@ -483,7 +541,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if settings == nil {
             let controller = NSHostingController(rootView: BoardSettings(
                 model: model, schedule: schedule, displayCorners: displayCorners,
-                setRoundedDisplayCorners: { [weak self] in self?.setRoundedDisplayCorners($0) }
+                setRoundedDisplayCorners: { [weak self] in self?.setRoundedDisplayCorners($0) },
+                setDesktopBoardHidden: { [weak self] in self?.setDesktopBoardHidden($0) }
             ))
             let window = NSWindow(contentViewController: controller)
             window.title = "Dayboard Settings"

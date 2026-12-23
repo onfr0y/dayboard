@@ -182,8 +182,10 @@ struct AgendaWidget: View {
     @ObservedObject var schedule: ScheduleModel
     let pomodoro: SessionTimer
     let meditation: SessionTimer
+    @ObservedObject var screenBreak: ScreenBreakController
     let openPomodoro: () -> Void
     let openMeditation: () -> Void
+    let hideBoard: () -> Void
     let openSettings: () -> Void
     let editEvent: (ScheduleEvent, Date) -> Void
     private var tone: WallpaperText { WallpaperText(light: schedule.lightText) }
@@ -490,6 +492,7 @@ struct AgendaWidget: View {
                 .disabled(model.journalBusy)
                 .help(model.journalProblem ?? "Today’s Daily Journal")
                 SessionTimerButton(timer: pomodoro, action: openPomodoro)
+                ScreenBreakIndicator(controller: screenBreak)
                 SessionTimerButton(timer: meditation, action: openMeditation)
                 Spacer(minLength: 3)
                 if model.busy {
@@ -502,6 +505,13 @@ struct AgendaWidget: View {
                 } else {
                     Button("Enable live sync", action: openSettings).buttonStyle(.plain)
                 }
+                ForEach(ObsidianVault.allCases) { vault in
+                    Button(action: vault.open) {
+                        Label(vault.displayName, systemImage: "arrow.up.right")
+                    }
+                    .buttonStyle(.plain)
+                    .help(vault.helpText)
+                }
                 if let url = URL(string: "https://app.notion.com/p/Authentic-Page-for-enthusiast-2273acdaf75481d9a641d34e0a9cbd2f?source=copy_link") {
                     Link(destination: url) { Label("Notion", systemImage: "arrow.up.right") }
                         .buttonStyle(.plain)
@@ -513,6 +523,7 @@ struct AgendaWidget: View {
                     }
                     .disabled(model.busy && !schedule.canReadMacCalendar)
                 }
+                GlyphButton(symbol: "eye.slash", label: "Hide desktop board (⌃⌥D)", action: hideBoard)
                 GlyphButton(symbol: "gearshape", label: "Dayboard settings", action: openSettings)
             }
             .font(.system(size: 11, weight: .medium, design: .monospaced))
