@@ -242,10 +242,14 @@ final class ScreenBreakController: NSObject, ObservableObject, NSMenuDelegate {
     }
 
     func snoozeWarning() {
+        postponeWarning(byMinutes: Self.snoozeMinutes)
+    }
+
+    func postponeWarning(byMinutes minutes: Int) {
         dismissWarningPanel(animated: true)
         clearWarningState()
         if enabled {
-            scheduleNextBreak(inMinutes: Self.snoozeMinutes)
+            scheduleNextBreak(inMinutes: max(1, minutes))
             ensureTicker()
         } else {
             nextBreakDate = nil
@@ -744,14 +748,18 @@ final class ScreenBreakController: NSObject, ObservableObject, NSMenuDelegate {
     // MARK: - Warning Panel Management
 
     private func warningPanelFrame() -> NSRect? {
-        guard let screen = NSScreen.main ?? NSScreen.screens.first else { return nil }
+        let mouse = NSEvent.mouseLocation
+        let screen = NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) }
+            ?? NSScreen.main
+            ?? NSScreen.screens.first
+        guard let screen else { return nil }
         let visible = screen.visibleFrame
-        let width: CGFloat = 332
-        let height: CGFloat = 136
-        let margin: CGFloat = 20
+        let width: CGFloat = 340
+        let height: CGFloat = 120
+        let margin: CGFloat = 22
         return NSRect(
             x: visible.maxX - width - margin,
-            y: visible.maxY - height - margin,
+            y: visible.minY + margin,
             width: width,
             height: height
         )
@@ -770,30 +778,19 @@ final class ScreenBreakController: NSObject, ObservableObject, NSMenuDelegate {
             defer: false
         )
         panel.title = "Dayboard Break Reminder"
+        panel.level = .floating
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = true
-        panel.level = .floating
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         panel.hidesOnDeactivate = false
-        panel.isMovable = true
+        panel.becomesKeyOnlyIfNeeded = true
+        panel.appearance = NSAppearance(named: .darkAqua)
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         panel.onCancel = { [weak self] in self?.skipWarning() }
 
         let hosting = NSHostingView(rootView: ScreenBreakWarning(controller: self))
         hosting.frame = NSRect(origin: .zero, size: frame.size)
-
-        if #available(macOS 26, *) {
-            let glass = NSGlassEffectView(frame: hosting.frame)
-            glass.cornerRadius = 28
-            glass.style = .regular
-            glass.appearance = NSAppearance(named: .aqua)
-            glass.tintColor = NSColor(white: 1.0, alpha: 0.22)
-            hosting.autoresizingMask = [.width, .height]
-            glass.contentView = hosting
-            panel.contentView = glass
-        } else {
-            panel.contentView = hosting
-        }
+        panel.contentView = hosting
 
         warningPanel = panel
         let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
@@ -802,8 +799,8 @@ final class ScreenBreakController: NSObject, ObservableObject, NSMenuDelegate {
             panel.alphaValue = 1
             panel.orderFrontRegardless()
         } else {
-            panel.setFrame(frame.offsetBy(dx: 0, dy: 12), display: true)
             panel.alphaValue = 0
+            panel.setFrameOrigin(NSPoint(x: frame.minX, y: frame.minY - 10))
             panel.orderFrontRegardless()
             NSAnimationContext.runAnimationGroup { context in
                 context.duration = 0.28
@@ -841,7 +838,9 @@ final class ScreenBreakController: NSObject, ObservableObject, NSMenuDelegate {
         }
         breakPanels.removeAll()
 
-        let title = isPomodoroBreak ? "Dayboard Pomodoro Break" : "Dayboard Screen Break"
+        let windowTitle = isPomodoroBreak ? "Dayboard Pomodoro Break" : "Dayboard Screen Break"
+        let breakLabel = isPomodoroBreak ? "Pomodoro break" : "Screen break"
+        let canSnooze = enabled && !isPomodoroBreak
         let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
 
         for screen in NSScreen.screens {
@@ -851,39 +850,57 @@ final class ScreenBreakController: NSObject, ObservableObject, NSMenuDelegate {
                 backing: .buffered,
                 defer: false
             )
-            panel.title = title
+            panel.title = windowTitle
+            panel.level = .screenSaver
+            panel.appearance = NSAppearance(named: .darkAqua)
             panel.isOpaque = false
             panel.backgroundColor = .clear
             panel.hasShadow = false
-            panel.level = .screenSaver
             panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
             panel.hidesOnDeactivate = false
+            panel.isReleasedWhenClosed = false
             panel.onCancel = { [weak self] in
                 self?.finishBreak(snooze: false, animated: true)
             }
 
-            let wallpaper = blurredWallpaper(for: screen)
-            let view = ScreenBreakView(controller: self, wallpaper: wallpaper)
-            panel.contentView = NSHostingView(rootView: view)
-            panel.setFrame(screen.frame, display: true)
+            let effectView = NSVisualEffectView(frame: NSRect(origin: .zero, size: screen.frame.size))
+            effectView.blendingMode = .behindWindow
+            effectView.material = .fullScreenUI
+            effectView.state = .active
 
-            if animated && !reduceMotion {
-                panel.alphaValue = 0
-                panel.orderFrontRegardless()
-                NSAnimationContext.runAnimationGroup { context in
-                    context.duration = 0.45
-                    context.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                    panel.animator().alphaValue = 1
-                }
-            } else {
-                panel.alphaValue = 1
-                panel.orderFrontRegardless()
-            }
+            let wallpaper = blurredWallpaper(for: screen)
+            let view = ScreenBreakView(
+                controller: self,
+                title: breakLabel,
+                canSnooze: canSnooze,
+                wallpaper: wallpaper
+            )
+            let hosting = NSHostingView(rootView: view)
+            hosting.frame = effectView.bounds
+            hosting.autoresizingMask = [.width, .height]
+            effectView.addSubview(hosting)
+
+            panel.contentView = effectView
+            panel.setFrame(screen.frame, display: true)
+            panel.alphaValue = (animated && !reduceMotion) ? 0 : 1
+            panel.orderFrontRegardless()
 
             breakPanels.append(panel)
         }
 
-        breakPanels.first?.makeKey()
+        let mouse = NSEvent.mouseLocation
+        let keyPanel = breakPanels.first { NSMouseInRect(mouse, $0.frame, false) } ?? breakPanels.first
+        keyPanel?.makeKey()
+
+        if animated && !reduceMotion {
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.45
+                context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                for panel in breakPanels {
+                    panel.animator().alphaValue = 1
+                }
+            }
+        }
     }
 
     private func closeBreakPanels(animated: Bool) {
@@ -940,7 +957,7 @@ final class ScreenBreakController: NSObject, ObservableObject, NSMenuDelegate {
         let clamped = max(0, seconds)
         let minutes = clamped / 60
         let secs = clamped % 60
-        return String(format: "%02d:%02d", minutes, secs)
+        return String(format: "%d:%02d", minutes, secs)
     }
 
     enum WallpaperError: Error {
@@ -968,141 +985,94 @@ private final class ScreenBreakPanel: NSPanel {
 
 // MARK: - Pre-Break Warning Popup
 
+private struct ReminderSurface<S: InsettableShape>: ViewModifier {
+    let shape: S
+
+    func body(content: Content) -> some View {
+        content
+            .background(Color.black.opacity(0.84), in: shape)
+            .overlay {
+                shape
+                    .strokeBorder(Color.white.opacity(0.10), lineWidth: 1)
+                    .allowsHitTesting(false)
+            }
+    }
+}
+
+private struct ReminderButtonStyle: ViewModifier {
+    func body(content: Content) -> some View {
+        content
+            .buttonStyle(.bordered)
+            .tint(.white)
+    }
+}
+
 private struct ScreenBreakWarning: View {
     @ObservedObject var controller: ScreenBreakController
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    private var headline: String {
+    private var timeLabel: String {
         if controller.isDeferring {
-            return "Waiting for a pause"
+            return "…"
         }
-        if controller.finalSeconds != nil {
-            return "Starting screen break"
+        let secs = max(0, controller.finalSeconds ?? controller.warningSeconds ?? 0)
+        if secs >= 60 {
+            return String(format: "%d:%02d", secs / 60, secs % 60)
         }
-        return "Screen break soon"
-    }
-
-    private var badgeText: String {
-        if controller.isDeferring {
-            return "Paused"
-        }
-        let secs = controller.finalSeconds ?? controller.warningSeconds ?? 0
         return "\(secs)s"
     }
 
     var body: some View {
-        if #available(macOS 26, *) {
-            content
-        } else {
-            content
-                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 28, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 28, style: .continuous)
-                        .strokeBorder(.black.opacity(0.08), lineWidth: 1)
-                        .allowsHitTesting(false)
-                }
-        }
-    }
-
-    private var content: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .center, spacing: 10) {
-                Image(systemName: "eye")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(.primary)
-                    .frame(width: 28, height: 28)
+        let shape = RoundedRectangle(cornerRadius: 20, style: .continuous)
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .center, spacing: 12) {
+                Image(systemName: "leaf")
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundStyle(Color(red: 0.72, green: 0.83, blue: 0.74))
+                    .frame(width: 38, height: 38)
+                    .background(Color.white.opacity(0.09), in: Circle())
+                    .accessibilityHidden(true)
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(headline)
-                        .font(.system(size: 13.5, weight: .semibold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                    Text("Look away when you’re ready.")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                    Text(controller.finalSeconds != nil ? "Starting screen break" : "Screen break soon")
+                        .font(.system(size: 13, weight: .semibold))
+                    Text(controller.isDeferring ? "Waiting for a pause" : "Look away when you’re ready.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Color.white.opacity(0.73))
                 }
 
-                Spacer(minLength: 4)
+                Spacer()
 
-                countdownBadge
+                Text(timeLabel)
+                    .font(.system(size: 17, weight: .medium))
+                    .monospacedDigit()
+                    .contentTransition(.numericText(countsDown: true))
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: timeLabel)
             }
 
-            actionButtons
-        }
-        .padding(.horizontal, 18)
-        .padding(.vertical, 16)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-        .environment(\.colorScheme, .light)
-    }
-
-    @ViewBuilder
-    private var countdownBadge: some View {
-        let label = Text(badgeText)
-            .font(.system(size: 11.5, weight: .semibold, design: .rounded))
-            .monospacedDigit()
-            .contentTransition(.numericText(countsDown: true))
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: badgeText)
-            .foregroundStyle(.primary)
-            .padding(.horizontal, 9)
-            .padding(.vertical, 4)
-
-        if #available(macOS 26, *) {
-            label
-                .glassEffect(.regular, in: Capsule())
-        } else {
-            label
-                .background(.black.opacity(0.07), in: Capsule())
-        }
-    }
-
-    @ViewBuilder
-    private var actionButtons: some View {
-        if #available(macOS 26, *) {
-            GlassEffectContainer(spacing: 8) {
-                HStack(spacing: 8) {
-                    Button("Start Now") {
-                        controller.startManualBreak()
-                    }
-                    .buttonStyle(.glassProminent)
-                    .controlSize(.regular)
-
-                    Button("Snooze 5m") {
-                        controller.snoozeWarning()
-                    }
-                    .buttonStyle(.glass)
-                    .controlSize(.regular)
-
-                    Button("Skip") {
-                        controller.skipWarning()
-                    }
-                    .buttonStyle(.glass)
-                    .controlSize(.regular)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
-        } else {
-            HStack(spacing: 8) {
-                Button("Start Now") {
+            HStack(spacing: 6) {
+                Button("Start now") {
                     controller.startManualBreak()
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.regular)
 
-                Button("Snooze 5m") {
-                    controller.snoozeWarning()
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.regular)
+                Spacer()
 
-                Button("Skip") {
-                    controller.skipWarning()
+                ForEach([1, 5, 15], id: \.self) { minutes in
+                    Button("+\(minutes) min") {
+                        controller.postponeWarning(byMinutes: minutes)
+                    }
+                    .accessibilityLabel("Postpone by \(minutes) minutes")
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.regular)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .font(.system(size: 11, weight: .medium))
+            .modifier(ReminderButtonStyle())
+            .controlSize(.small)
         }
+        .padding(14)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .foregroundStyle(Color.white)
+        .modifier(ReminderSurface(shape: shape))
+        .preferredColorScheme(.dark)
     }
 }
 
@@ -1110,182 +1080,120 @@ private struct ScreenBreakWarning: View {
 
 private struct ScreenBreakView: View {
     @ObservedObject var controller: ScreenBreakController
+    let title: String
+    let canSnooze: Bool
     let wallpaper: NSImage?
+
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    private var appeared = SwiftUI.State<Bool>(wrappedValue: false)
 
-    private let accent = Color(red: 0.62, green: 0.86, blue: 0.80)
-    private let ringDiameter: CGFloat = 172
+    private let accent = Color(red: 0.70, green: 0.80, blue: 0.72)
+    private let textPrimary = Color(red: 0.95, green: 0.92, blue: 0.90)
+    private let textSecondary = Color(red: 0.77, green: 0.74, blue: 0.73)
 
-    private var formattedPrimaryTime: String {
-        if controller.remaining >= 60 {
-            let mins = controller.remaining / 60
-            let secs = controller.remaining % 60
-            return String(format: "%d:%02d", mins, secs)
-        }
-        return "\(controller.remaining)s"
+    private var formattedTime: String {
+        let clamped = max(0, controller.remaining)
+        return String(format: "%02d:%02d", clamped / 60, clamped % 60)
     }
 
     var body: some View {
-        ZStack {
-            backgroundLayer
-            hudCard
-                .padding(32)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .ignoresSafeArea()
-        .environment(\.colorScheme, .dark)
-    }
+        let isShown = appeared.wrappedValue || reduceMotion
+        VStack(alignment: .leading) {
+            Label(title, systemImage: "leaf")
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(textSecondary)
 
-    @ViewBuilder
-    private var backgroundLayer: some View {
-        ZStack {
-            if let wallpaper {
-                Image(nsImage: wallpaper)
-                    .resizable()
-                    .aspectRatio(contentMode: .fill)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .clipped()
-            } else {
-                LinearGradient(
-                    colors: [
-                        Color(red: 0.08, green: 0.11, blue: 0.16),
-                        Color(red: 0.05, green: 0.07, blue: 0.11)
-                    ],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                )
-            }
+            Spacer()
 
-            Color.black.opacity(0.32)
-        }
-    }
+            VStack(spacing: 28) {
+                VStack(spacing: 8) {
+                    Text("Rest your eyes")
+                        .font(.system(size: 32, weight: .medium))
+                        .foregroundStyle(textPrimary)
+                        .accessibilityAddTraits(.isHeader)
 
-    @ViewBuilder
-    private var hudCard: some View {
-        if #available(macOS 26, *) {
-            GlassEffectContainer(spacing: 16) {
-                cardContent
-                    .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 32, style: .continuous))
-            }
-        } else {
-            cardContent
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 32, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 32, style: .continuous)
-                        .strokeBorder(.white.opacity(0.18), lineWidth: 1)
-                        .allowsHitTesting(false)
+                    Text("Look at something in the distance.")
+                        .font(.system(size: 15))
+                        .foregroundStyle(textSecondary)
                 }
-        }
-    }
+                .opacity(isShown ? 1 : 0)
+                .offset(y: isShown ? 0 : 8)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.35).delay(0.23), value: appeared.wrappedValue)
 
-    private var cardContent: some View {
-        VStack(spacing: 22) {
-            Label(
-                controller.isPomodoroBreak ? "Pomodoro Break" : "Screen Break",
-                systemImage: controller.isPomodoroBreak ? "cup.and.saucer" : "eye"
-            )
-            .font(.system(size: 12, weight: .semibold, design: .monospaced))
-            .tracking(1.2)
-            .textCase(.uppercase)
-            .foregroundStyle(.white.opacity(0.78))
+                ZStack {
+                    Circle()
+                        .strokeBorder(Color.white.opacity(0.16), lineWidth: 1)
 
-            progressRing
+                    Circle()
+                        .trim(from: 0, to: controller.breakProgress)
+                        .stroke(accent, style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                        .rotationEffect(.degrees(-90))
 
-            VStack(spacing: 6) {
-                Text("Look at something in the distance.")
-                    .font(.system(size: 22, weight: .medium, design: .rounded))
-                    .foregroundStyle(.white)
-                    .multilineTextAlignment(.center)
-
-                Text("\(controller.remaining) seconds remaining")
-                    .font(.system(size: 14, weight: .regular))
-                    .monospacedDigit()
-                    .foregroundStyle(.white.opacity(0.76))
-                    .contentTransition(.numericText(countsDown: true))
-                    .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: controller.remaining)
-            }
-
-            controlsRow
-        }
-        .padding(.horizontal, 40)
-        .padding(.vertical, 34)
-        .frame(minWidth: 380, maxWidth: 440)
-    }
-
-    private var progressRing: some View {
-        ZStack {
-            Circle()
-                .stroke(.white.opacity(0.16), lineWidth: 6)
-
-            Circle()
-                .trim(from: 0, to: controller.breakProgress)
-                .stroke(accent, style: StrokeStyle(lineWidth: 6, lineCap: .round))
-                .rotationEffect(.degrees(-90))
-                .animation(reduceMotion ? nil : .easeOut(duration: 0.35), value: controller.breakProgress)
-
-            Text(formattedPrimaryTime)
-                .font(.system(size: 44, weight: .light, design: .rounded))
-                .monospacedDigit()
-                .foregroundStyle(.white)
-                .contentTransition(.numericText(countsDown: true))
-                .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: formattedPrimaryTime)
-        }
-        .frame(width: ringDiameter, height: ringDiameter)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Break countdown")
-        .accessibilityValue("\(controller.remaining) seconds remaining")
-    }
-
-    @ViewBuilder
-    private var controlsRow: some View {
-        if #available(macOS 26, *) {
-            GlassEffectContainer(spacing: 10) {
-                HStack(spacing: 10) {
-                    if !controller.isPomodoroBreak {
-                        Button("Snooze 5m") {
-                            controller.finishBreak(snooze: true, animated: true)
-                        }
-                        .buttonStyle(.glass)
-                        .controlSize(.large)
-                    }
-
-                    Button("Skip") {
-                        controller.finishBreak(snooze: false, animated: true)
-                    }
-                    .buttonStyle(.glass)
-                    .controlSize(.large)
-
-                    Button("End Break") {
-                        controller.finishBreak(snooze: false, animated: true)
-                    }
-                    .buttonStyle(.glassProminent)
-                    .controlSize(.large)
-                    .tint(accent)
+                    Text(formattedTime)
+                        .font(.system(size: 30, weight: .regular))
+                        .monospacedDigit()
+                        .foregroundStyle(textPrimary)
+                        .contentTransition(.numericText(countsDown: true))
+                        .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: controller.remaining)
+                        .accessibilityLabel("\(controller.remaining) seconds remaining")
                 }
+                .frame(width: 122, height: 122)
+                .opacity(isShown ? 1 : 0)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.31).delay(0.435), value: appeared.wrappedValue)
             }
-        } else {
+            .frame(maxWidth: .infinity)
+
+            Spacer()
+
             HStack(spacing: 10) {
-                if !controller.isPomodoroBreak {
-                    Button("Snooze 5m") {
+                Spacer()
+
+                if canSnooze {
+                    Button("Snooze 5 min") {
                         controller.finishBreak(snooze: true, animated: true)
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.large)
                 }
 
-                Button("Skip") {
+                Button("Skip break") {
                     controller.finishBreak(snooze: false, animated: true)
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.large)
-
-                Button("End Break") {
-                    controller.finishBreak(snooze: false, animated: true)
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.large)
-                .tint(accent)
+                .keyboardShortcut(.cancelAction)
             }
+            .font(.system(size: 13, weight: .medium))
+            .controlSize(.large)
+            .buttonStyle(.bordered)
+            .tint(accent)
+            .opacity(isShown ? 1 : 0)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.25).delay(0.56), value: appeared.wrappedValue)
+        }
+        .padding(40)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .preferredColorScheme(.dark)
+        .background {
+            ZStack {
+                GeometryReader { proxy in
+                    if let wallpaper {
+                        Image(nsImage: wallpaper)
+                            .resizable()
+                            .aspectRatio(contentMode: .fill)
+                            .frame(width: proxy.size.width, height: proxy.size.height)
+                            .clipped()
+                    }
+                }
+
+                Color.black.opacity(wallpaper != nil ? 0.48 : 0.25)
+
+                RadialGradient(
+                    colors: [Color.black.opacity(0.36), .clear],
+                    center: .center,
+                    startRadius: 65,
+                    endRadius: 420
+                )
+            }
+            .ignoresSafeArea()
+        }
+        .onAppear {
+            appeared.wrappedValue = true
         }
     }
 }
@@ -1300,27 +1208,24 @@ struct BreakWallpaperPicker: View {
     private var errorMessage = SwiftUI.State<String?>(wrappedValue: nil)
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            previewArea
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Use the same photo you chose for your desktop.")
 
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Screen Break Wallpaper")
-                    .font(.headline)
-                Text("Use the same photo you chose for your desktop.")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
+            HStack(spacing: 10) {
+                PhotosPicker("Choose from Photos", selection: selectedPhoto.projectedValue, matching: .images)
+                Button("Choose image file…") {
+                    chooseFile()
+                }
             }
 
             if let message = errorMessage.wrappedValue {
                 Text(message)
-                    .font(.callout)
-                    .foregroundStyle(.red)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
-
-            pickerButtons
         }
-        .padding(22)
-        .frame(width: 380)
+        .padding(20)
+        .frame(width: 360)
         .onChange(of: selectedPhoto.wrappedValue) { _, item in
             guard let item else { return }
             Task { @MainActor in
@@ -1329,106 +1234,10 @@ struct BreakWallpaperPicker: View {
         }
     }
 
-    private var previewArea: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(.quaternary)
-
-            if let image = controller.currentPreviewImage() {
-                Image(nsImage: image)
-                    .resizable()
-                    .aspectRatio(contentMode: .fill)
-                    .frame(height: 170)
-                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-            } else {
-                VStack(spacing: 8) {
-                    Image(systemName: "photo")
-                        .font(.system(size: 28))
-                        .foregroundStyle(.secondary)
-                    Text("macOS Wallpaper")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-        }
-        .frame(height: 170)
-        .id(controller.wallpaperRevision)
-        .overlay {
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(.primary.opacity(0.1), lineWidth: 1)
-                .allowsHitTesting(false)
-        }
-    }
-
-    @ViewBuilder
-    private var pickerButtons: some View {
-        if #available(macOS 26, *) {
-            GlassEffectContainer(spacing: 8) {
-                VStack(spacing: 8) {
-                    PhotosPicker(selection: selectedPhoto.projectedValue, matching: .images) {
-                        Label("Choose from Photos", systemImage: "photo.on.rectangle")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.glassProminent)
-                    .controlSize(.large)
-
-                    HStack(spacing: 8) {
-                        Button {
-                            chooseImageFile()
-                        } label: {
-                            Label("Choose image file…", systemImage: "folder")
-                                .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(.glass)
-                        .controlSize(.regular)
-
-                        Button("Use macOS wallpaper") {
-                            errorMessage.wrappedValue = nil
-                            controller.clearWallpaperOverride()
-                        }
-                        .buttonStyle(.glass)
-                        .controlSize(.regular)
-                        .disabled(!controller.hasCustomWallpaper)
-                    }
-                }
-            }
-        } else {
-            VStack(spacing: 8) {
-                PhotosPicker(selection: selectedPhoto.projectedValue, matching: .images) {
-                    Label("Choose from Photos", systemImage: "photo.on.rectangle")
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.large)
-
-                HStack(spacing: 8) {
-                    Button {
-                        chooseImageFile()
-                    } label: {
-                        Label("Choose image file…", systemImage: "folder")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.regular)
-
-                    Button("Use macOS wallpaper") {
-                        errorMessage.wrappedValue = nil
-                        controller.clearWallpaperOverride()
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.regular)
-                    .disabled(!controller.hasCustomWallpaper)
-                }
-            }
-        }
-    }
-
-    private func chooseImageFile() {
+    private func chooseFile() {
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.image]
-        panel.allowsMultipleSelection = false
         panel.canChooseDirectories = false
-        panel.prompt = "Choose"
         guard panel.runModal() == .OK, let url = panel.url else { return }
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
             errorMessage.wrappedValue = "Couldn’t open this file. Try another image."
@@ -1437,12 +1246,14 @@ struct BreakWallpaperPicker: View {
         do {
             try controller.storeWallpaper(source)
             errorMessage.wrappedValue = nil
+            close()
         } catch {
             errorMessage.wrappedValue = "Couldn’t open this file. Try another image."
         }
     }
 
     private func importPhotoItem(_ item: PhotosPickerItem) async {
+        defer { selectedPhoto.wrappedValue = nil }
         do {
             guard let data = try await item.loadTransferable(type: Data.self),
                   let source = CGImageSourceCreateWithData(data as CFData, nil) else {
@@ -1451,6 +1262,7 @@ struct BreakWallpaperPicker: View {
             }
             try controller.storeWallpaper(source)
             errorMessage.wrappedValue = nil
+            close()
         } catch {
             errorMessage.wrappedValue = "Couldn’t open this photo. Try another image."
         }
@@ -1465,7 +1277,7 @@ struct ScreenBreakIndicator: View {
 
     private var labelText: String? {
         if controller.isBreakActive {
-            return "\(controller.remaining)s"
+            return ScreenBreakController.formatIndicatorCountdown(controller.remaining)
         }
         guard controller.enabled, let seconds = controller.nextBreakSeconds else {
             return nil
@@ -1473,8 +1285,10 @@ struct ScreenBreakIndicator: View {
         return ScreenBreakController.formatIndicatorCountdown(seconds)
     }
 
-    private var symbolName: String {
-        controller.enabled || controller.isBreakActive ? "eye" : "eye.slash"
+    private var accessibilityCountdown: String {
+        let seconds = controller.isBreakActive ? controller.remaining : (controller.nextBreakSeconds ?? 0)
+        let clamped = max(0, seconds)
+        return "\(clamped / 60) minutes, \(clamped % 60) seconds"
     }
 
     var body: some View {
@@ -1482,17 +1296,18 @@ struct ScreenBreakIndicator: View {
             popUpMenu()
         } label: {
             if let labelText {
-                Label(labelText, systemImage: symbolName)
+                Label(labelText, systemImage: "eye")
                     .monospacedDigit()
+                    .fixedSize()
             } else {
-                Image(systemName: symbolName)
+                Image(systemName: "eye.slash")
             }
         }
         .buttonStyle(.plain)
         .background(MenuAnchorBridge(anchor: anchorView.projectedValue))
-        .accessibilityLabel("Next screen break")
-        .accessibilityValue(labelText ?? "Off")
         .help("Time until the next screen break")
+        .accessibilityLabel("Next screen break")
+        .accessibilityValue(labelText != nil ? accessibilityCountdown : "Off")
     }
 
     private func popUpMenu() {
